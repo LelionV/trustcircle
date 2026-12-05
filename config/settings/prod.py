@@ -6,11 +6,16 @@ DEBUG = False
 
 if not ALLOWED_HOSTS:  # noqa: F405
     raise RuntimeError("DJANGO_ALLOWED_HOSTS must be set in production.")
+# Rate limits need a cache shared by every app process. Without Redis, use the
+# database (its table is created by `manage.py startup_tasks` / `createcachetable`).
 if "LocMemCache" in CACHES["default"]["BACKEND"]:  # noqa: F405
-    raise RuntimeError(
-        "Production needs a shared cache for rate limits: set USE_REDIS_CACHE=True (with REDIS_URL), "
-        "or USE_DATABASE_CACHE=True if you have no Redis (then run `python manage.py createcachetable`)."
-    )
+    CACHES = {  # noqa: F405
+        "default": {
+            "BACKEND": "django.core.cache.backends.db.DatabaseCache",
+            "LOCATION": "django_cache",
+            "TIMEOUT": 300,
+        }
+    }
 if CELERY_TASK_ALWAYS_EAGER:  # noqa: F405
     raise RuntimeError("CELERY_TASK_ALWAYS_EAGER must be False in production.")
 
