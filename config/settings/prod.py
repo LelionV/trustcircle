@@ -51,6 +51,8 @@ EMAIL_BACKEND = env(
     "DJANGO_EMAIL_BACKEND", default="django.core.mail.backends.smtp.EmailBackend"
 )
 
-# Sandbox payments move no real money and must never be on in production.
-if SANDBOX_PAYMENTS_ENABLED and not env.bool("ALLOW_SANDBOX_IN_PRODUCTION", default=False):  # noqa: F405
-    raise RuntimeError("SANDBOX_PAYMENTS_ENABLED must be False in production.")
+# Sandbox payments move no real money, so production always turns them off,
+# whatever SANDBOX_PAYMENTS_ENABLED says. ALLOW_SANDBOX_IN_PRODUCTION=True keeps
+# them on, only for a private test server that no real users can reach.
+if not env.bool("ALLOW_SANDBOX_IN_PRODUCTION", default=False):
+    SANDBOX_PAYMENTS_ENABLED = False
