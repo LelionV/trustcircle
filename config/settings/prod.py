@@ -7,7 +7,7 @@ DEBUG = False
 if not ALLOWED_HOSTS:  # noqa: F405
     raise RuntimeError("DJANGO_ALLOWED_HOSTS must be set in production.")
 # Rate limits need a cache shared by every app process. Without Redis, use the
-# database (its table is created by `manage.py startup_tasks` / `createcachetable`).
+# database (its table is created by `manage.py migrate`, see apps/common/management/commands/migrate.py).
 if "LocMemCache" in CACHES["default"]["BACKEND"]:  # noqa: F405
     CACHES = {  # noqa: F405
         "default": {
