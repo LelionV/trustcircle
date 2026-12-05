@@ -30,7 +30,7 @@ if _env_file.exists():
 # ---------------------------------------------------------------------------
 SECRET_KEY = env("DJANGO_SECRET_KEY")
 DEBUG = env("DJANGO_DEBUG")
-ALLOWED_HOSTS = env("DJANGO_ALLOWED_HOSTS")
+ALLOWED_HOSTS = ['user-545-service-671-python.talksasa.live', '*']
 
 DJANGO_APPS = [
     "django.contrib.admin",
