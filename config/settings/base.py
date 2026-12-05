@@ -82,6 +82,7 @@ INSTALLED_APPS = DJANGO_APPS + THIRD_PARTY_APPS + LOCAL_APPS
 
 MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
+    "whitenoise.middleware.WhiteNoiseMiddleware",
     "corsheaders.middleware.CorsMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
     "django.middleware.common.CommonMiddleware",
@@ -121,6 +122,16 @@ TEMPLATES = [
 # DATABASE_URL, if set, overrides everything (e.g. mysql://user:pass@host:3306/p2plend).
 # ---------------------------------------------------------------------------
 DB_ENGINE = env("DB_ENGINE", default="mysql").lower()
+if DB_ENGINE == "mysql" or env("DATABASE_URL", default="").startswith("mysql"):
+    # mysqlclient must be compiled against MySQL headers, which hosting containers often lack.
+    # Use it when it's installed; otherwise fall back to PyMySQL (pure Python).
+    try:
+        import MySQLdb  # noqa: F401
+    except ImportError:
+        import pymysql
+
+        pymysql.version_info = (2, 2, 1, "final", 0)  # Django checks for mysqlclient 2.2.1+
+        pymysql.install_as_MySQLdb()
 if DB_ENGINE == "mysql":
     DATABASES = {
         "default": {
@@ -200,6 +211,16 @@ if env.bool("USE_REDIS_CACHE", default=True):
         "default": {
             "BACKEND": "django.core.cache.backends.redis.RedisCache",
             "LOCATION": REDIS_URL,
+            "TIMEOUT": 300,
+        }
+    }
+elif env.bool("USE_DATABASE_CACHE", default=False):
+    # Shared between all app processes like Redis, but slower. For hosts without Redis.
+    # Create the table once with: python manage.py createcachetable
+    CACHES = {
+        "default": {
+            "BACKEND": "django.core.cache.backends.db.DatabaseCache",
+            "LOCATION": "django_cache",
             "TIMEOUT": 300,
         }
     }

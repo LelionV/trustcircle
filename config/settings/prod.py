@@ -6,8 +6,11 @@ DEBUG = False
 
 if not ALLOWED_HOSTS:  # noqa: F405
     raise RuntimeError("DJANGO_ALLOWED_HOSTS must be set in production.")
-if "RedisCache" not in CACHES["default"]["BACKEND"]:  # noqa: F405
-    raise RuntimeError("Production requires Redis (USE_REDIS_CACHE=True) for shared rate limits.")
+if "LocMemCache" in CACHES["default"]["BACKEND"]:  # noqa: F405
+    raise RuntimeError(
+        "Production needs a shared cache for rate limits: set USE_REDIS_CACHE=True (with REDIS_URL), "
+        "or USE_DATABASE_CACHE=True if you have no Redis (then run `python manage.py createcachetable`)."
+    )
 if CELERY_TASK_ALWAYS_EAGER:  # noqa: F405
     raise RuntimeError("CELERY_TASK_ALWAYS_EAGER must be False in production.")
 
@@ -25,9 +28,18 @@ SESSION_COOKIE_HTTPONLY = True
 X_FRAME_OPTIONS = "DENY"
 CSRF_TRUSTED_ORIGINS = env.list("DJANGO_CSRF_TRUSTED_ORIGINS", default=[])
 
+# Static files. WhiteNoise serves them from inside Django, so no Nginx is needed.
+# DJANGO_STATIC_MANIFEST=True: hashed file names and long caching, but `collectstatic` MUST
+# run before the app starts (pages error otherwise). Leave it off on hosts that only run
+# `pip install` + the server (e.g. Talksasa): files are then served straight from the apps.
+if env.bool("DJANGO_STATIC_MANIFEST", default=False):
+    _static_backend = "whitenoise.storage.CompressedManifestStaticFilesStorage"
+else:
+    _static_backend = "django.contrib.staticfiles.storage.StaticFilesStorage"
+    WHITENOISE_USE_FINDERS = True
 STORAGES = {
     "default": {"BACKEND": "django.core.files.storage.FileSystemStorage"},
-    "staticfiles": {"BACKEND": "django.contrib.staticfiles.storage.ManifestStaticFilesStorage"},
+    "staticfiles": {"BACKEND": _static_backend},
 }
 
 EMAIL_BACKEND = env(

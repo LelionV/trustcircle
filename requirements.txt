@@ -11,7 +11,8 @@ django-cors-headers>=4.7,<5
 django-environ>=0.12,<0.15
 
 # Database: MySQL 8.0.11+ (or MariaDB 10.5+). Prebuilt wheels exist for Windows on Python 3.12/3.13.
-mysqlclient>=2.2.0
+PyMySQL>=1.1.1                 # pure Python, no compiler or MySQL headers needed (hosting containers)
+# mysqlclient is faster; if you install it yourself it is used instead (see config/settings/base.py).
 
 # Cache, queues, real-time
 redis>=5.2
@@ -21,3 +22,4 @@ channels-redis>=4.2,<5
 
 # Production server (Linux only; on Windows use `manage.py runserver`)
 gunicorn>=23; sys_platform != "win32"
+whitenoise>=6.8                # serves static files when there is no Nginx in front
