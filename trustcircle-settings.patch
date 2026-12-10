@@ -1,0 +1,2331 @@
+diff --git a/.env.example b/.env.example
+index e684e2d..61339f5 100644
+--- a/.env.example
++++ b/.env.example
+@@ -31,14 +31,18 @@ JWT_REFRESH_DAYS=7
+ 
+ PLATFORM_CURRENCY=KES
+ 
+-# Verification codes: "console" prints SMS codes in the runserver terminal.
++# Verification codes: TalkSasa SMS and the mail server are set up in the web app
++# (Administration > Payments, SMS & email). Until they are switched on there,
++# "console" prints SMS codes in the runserver terminal and email uses Django's settings.
+ SMS_BACKEND=console
+ DEFAULT_FROM_EMAIL=P2P Lend <no-reply@p2plend.local>
+ 
+ # --- Payments ------------------------------------------------------------
+ # Sandbox: test deposits/withdrawals with no real money (dev default True; production refuses it).
+ SANDBOX_PAYMENTS_ENABLED=True
+-# M-Pesa (Safaricom Daraja). Leave empty until you have credentials; test in the Daraja sandbox first.
++# M-Pesa (Safaricom Daraja): set it up in the web app (Administration > Payments, SMS & email > M-Pesa),
++# which keeps sandbox and live credentials and switches between them. The MPESA_* values below are
++# only used while M-Pesa is switched off there. Leave them empty if you use the web app.
+ MPESA_ENVIRONMENT=sandbox
+ MPESA_CONSUMER_KEY=
+ MPESA_CONSUMER_SECRET=
+@@ -61,5 +65,7 @@ FCM_CREDENTIALS_FILE=
+ # --- Optional: one URL instead of the DB_* values -------------------------
+ # DATABASE_URL=mysql://p2plend:password@127.0.0.1:3306/p2plend
+ 
+-# Encrypts payment and SMS keys stored in the database. Keep a copy: losing it makes saved keys unreadable.
++# Encrypts payment, M-Pesa, SMS and email passwords stored in the database. Required before saving
++# any of them in the web app. Keep a copy: losing it makes saved keys unreadable.
++# Generate: python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+ FIELD_ENCRYPTION_KEY=
+diff --git a/apps/authentication/services.py b/apps/authentication/services.py
+index f7bea5a..383aba5 100644
+--- a/apps/authentication/services.py
++++ b/apps/authentication/services.py
+@@ -1,11 +1,12 @@
+ """Registration and email/phone verification."""
++import logging
+ import secrets
+ from datetime import timedelta
+ 
+ from django.conf import settings
+ from django.contrib.auth.hashers import check_password, make_password
+-from django.core.mail import send_mail
+ from django.db import transaction
++from django.utils.html import escape
+ from django.utils import timezone
+ 
+ from apps.accounts.models import User
+@@ -14,7 +15,9 @@ from apps.common.exceptions import BusinessRuleViolation
+ from apps.common.phone import mask_email, mask_phone
+ 
+ from .models import OneTimeCode, OtpChannel
+-from .sms import send_sms
++from .sms import SmsNotConfigured, send_sms
++
++log = logging.getLogger(__name__)
+ 
+ 
+ def _generate_code() -> str:
+@@ -81,15 +84,40 @@ def request_code(user, channel) -> dict:
+         expires_at=now + timedelta(minutes=ttl),
+     )
+     message = f"Your P2P Lend verification code is {code}. It expires in {ttl} minutes. Never share it."
++    # A failed send raises, which rolls the new code back: the user can try again straight away.
+     if channel == OtpChannel.EMAIL:
+-        send_mail("Your P2P Lend verification code", message, None, [destination])
++        _send_code_email(destination, code, ttl, message)
+         sent_to = mask_email(destination)
+     else:
+-        send_sms(destination, message)
++        try:
++            send_sms(destination, message)
++        except SmsNotConfigured as exc:
++            log.error("Verification SMS to %s not sent: %s", mask_phone(destination), exc)
++            raise BusinessRuleViolation("We couldn't send the text message just now. Try again in a few minutes.",
++                                        code="delivery_failed") from exc
+         sent_to = mask_phone(destination)
+     return {"channel": channel, "sent_to": sent_to, "expires_in_minutes": ttl}
+ 
+ 
++def _send_code_email(destination, code, ttl, text):
++    from apps.platform_config.mailer import MailError, send_email
++
++    html = (
++        '<div style="font-family:Arial,Helvetica,sans-serif;font-size:15px;color:#1f2328;max-width:480px">'
++        "<p>Use this code to verify your email address on P2P Lend:</p>"
++        f'<p style="font-size:30px;font-weight:bold;letter-spacing:6px;margin:18px 0">{escape(code)}</p>'
++        f"<p>It expires in {ttl} minutes. Never share it with anyone, including our staff.</p>"
++        '<p style="color:#6b7280;font-size:13px">If you didn\'t ask for this code, you can ignore this email.</p>'
++        "</div>"
++    )
++    try:
++        send_email("Your P2P Lend verification code", text, [destination], html_message=html)
++    except MailError as exc:
++        log.error("Verification email to %s not sent: %s", mask_email(destination), exc)
++        raise BusinessRuleViolation("We couldn't send the email just now. Try again in a few minutes.",
++                                    code="delivery_failed") from exc
++
++
+ def verify_code(user, channel, code, request=None) -> User:
+     """
+     Check a code. Failed attempts are committed before the error is raised,
+diff --git a/apps/authentication/sms.py b/apps/authentication/sms.py
+index f02cae0..165941b 100644
+--- a/apps/authentication/sms.py
++++ b/apps/authentication/sms.py
+@@ -17,7 +17,7 @@ class SmsNotConfigured(RuntimeError):
+ 
+ 
+ def send_sms(phone: str, message: str) -> None:
+-    # An SMS account saved in Configuration > Payments & SMS takes priority (TalkSasa).
++    # A TalkSasa account switched on in Payments, SMS & email takes priority.
+     from apps.platform_config.services import active_sms
+     from apps.platform_config.talksasa import SmsError, send_one
+ 
+diff --git a/apps/money_urls.py b/apps/money_urls.py
+index 61c333b..6f47d29 100644
+--- a/apps/money_urls.py
++++ b/apps/money_urls.py
+@@ -27,6 +27,11 @@ urlpatterns = [
+     path("payments/<uuid:pk>/", payments.PaymentDetailView.as_view(), name="payment"),
+     path("payments/<uuid:pk>/cancel/", payments.PaymentCancelView.as_view(), name="payment-cancel"),
+     path("payments/<uuid:pk>/sandbox-confirm/", payments.SandboxConfirmView.as_view(), name="payment-sandbox"),
++    # M-Pesa (Daraja) results. Daraja refuses callback URLs containing "mpesa", so new payments use
++    # payments/callbacks/...; the payments/mpesa/... paths stay for payments started before.
++    path("payments/callbacks/stk/", payments.MpesaStkCallbackView.as_view(), name="daraja-stk-callback"),
++    path("payments/callbacks/payout-result/", payments.MpesaB2cResultView.as_view(), name="daraja-payout-result"),
++    path("payments/callbacks/payout-timeout/", payments.MpesaB2cTimeoutView.as_view(), name="daraja-payout-timeout"),
+     path("payments/mpesa/callback/", payments.MpesaStkCallbackView.as_view(), name="mpesa-callback"),
+     path("payments/mpesa/b2c-result/", payments.MpesaB2cResultView.as_view(), name="mpesa-b2c-result"),
+     path("payments/mpesa/b2c-timeout/", payments.MpesaB2cTimeoutView.as_view(), name="mpesa-b2c-timeout"),
+diff --git a/apps/notifications/services.py b/apps/notifications/services.py
+index 0bec2af..24a7b61 100644
+--- a/apps/notifications/services.py
++++ b/apps/notifications/services.py
+@@ -4,7 +4,9 @@ notify(user, kind, title, body, link) — the one call every module uses.
+ * In-app: always (a Notification row; the web app polls the unread count).
+ * Push: sent to the user's registered phones when FCM is configured
+   (settings.FCM_CREDENTIALS_FILE). Without it, push is skipped and logged.
+-* Email: for the kinds in EMAIL_KINDS when settings.NOTIFICATION_EMAILS is on.
++* Email: for the kinds in EMAIL_KINDS, through the mail server saved in the
++  admin screen (when its "email copies of notifications" box is ticked), or
++  through Django's EMAIL_* settings when settings.NOTIFICATION_EMAILS is on.
+ 
+ Delivery problems never break the business action that triggered them:
+ push and email run after the database transaction commits, and errors are
+@@ -13,7 +15,6 @@ logged rather than raised.
+ import logging
+ 
+ from django.conf import settings
+-from django.core.mail import send_mail
+ from django.db import IntegrityError, transaction
+ from django.utils import timezone
+ 
+@@ -50,9 +51,15 @@ def _deliver(notification_id):
+         send_push(note)
+     except Exception:  # noqa: BLE001
+         log.exception("Push notification %s failed", note.pk)
+-    if note.kind in EMAIL_KINDS and getattr(settings, "NOTIFICATION_EMAILS", False) and note.user.email:
++    if note.kind in EMAIL_KINDS and note.user.email:
+         try:
+-            send_mail(note.title, f"{note.body}\n\n— P2P Lend", settings.DEFAULT_FROM_EMAIL, [note.user.email])
++            from apps.platform_config.mailer import send_email
++            from apps.platform_config.services import active_mail
++
++            cfg = active_mail()
++            wanted = cfg.notification_emails if cfg else getattr(settings, "NOTIFICATION_EMAILS", False)
++            if wanted:
++                send_email(note.title, f"{note.body}\n\n— P2P Lend", [note.user.email], cfg=cfg)
+         except Exception:  # noqa: BLE001
+             log.exception("Notification email %s failed", note.pk)
+ 
+diff --git a/apps/payments/gateways.py b/apps/payments/gateways.py
+index dee9243..bb2c6a2 100644
+--- a/apps/payments/gateways.py
++++ b/apps/payments/gateways.py
+@@ -1,6 +1,6 @@
+ """
+ Deposits through IntaSend, Pesapal and Paystack. Keys and switches come from
+-the database (Configuration > Payments & SMS), not from .env.
++the database (Payments, SMS & email in the admin screen), not from .env.
+ 
+ Each provider only says a request was accepted. Money moves when the provider's
+ webhook arrives and the payment is verified, through payments.services.settle().
+@@ -71,7 +71,7 @@ def _enabled(code):
+     g = PaymentGateway.objects.filter(code=code).first()
+     if g is None or not g.is_enabled or gateway_problems(g):
+         raise ProviderNotConfigured(
+-            f"{LABELS.get(code, code)} isn't switched on. An administrator can set it up under Configuration > Payments & SMS.")
++            f"{LABELS.get(code, code)} isn't switched on. An administrator can set it up under Payments, SMS & email.")
+     return g
+ 
+ 
+diff --git a/apps/payments/providers.py b/apps/payments/providers.py
+index f5a654f..30ba554 100644
+--- a/apps/payments/providers.py
++++ b/apps/payments/providers.py
+@@ -11,16 +11,19 @@ apps.payments.services.settle(). A provider call returning successfully only
+ means the request was accepted, never that money moved.
+ 
+ The M-Pesa provider follows Safaricom's Daraja API (STK Push for collections,
+-B2C for payouts). It is switched on with environment variables and must be
+-tested against the Daraja sandbox before use. See README, "M-Pesa".
++B2C for payouts). It is set up in the admin screen (Payments, SMS & email >
++M-Pesa), which keeps sandbox and live credentials and says which one is in use.
++The MPESA_* values in .env still work when nothing is switched on there.
+ """
+ import base64
+ import json
+ import secrets
++import urllib.error
+ import urllib.request
+ from datetime import datetime
+ 
+ from django.conf import settings
++from django.core.exceptions import ImproperlyConfigured
+ 
+ 
+ class ProviderNotConfigured(RuntimeError):
+@@ -57,25 +60,71 @@ class SandboxProvider(PaymentProvider):
+         return self._ref()
+ 
+ 
++# Where Daraja sends results. Daraja refuses callback URLs that contain words such as
++# "mpesa" or "safaricom", so these paths avoid them. The older /payments/mpesa/... paths
++# are still accepted for payments started before the change.
++MPESA_CALLBACK_PATHS = {
++    "callback": "/api/v1/payments/callbacks/stk/",
++    "b2c-result": "/api/v1/payments/callbacks/payout-result/",
++    "b2c-timeout": "/api/v1/payments/callbacks/payout-timeout/",
++}
++
++
+ class MpesaProvider(PaymentProvider):
+     code = "MPESA"
+     collects_automatically = True
+ 
+-    def __init__(self):
+-        cfg = getattr(settings, "MPESA", {})
+-        required = ("CONSUMER_KEY", "CONSUMER_SECRET", "SHORTCODE", "PASSKEY", "CALLBACK_BASE_URL", "CALLBACK_TOKEN")
+-        if not all(cfg.get(k) for k in required):
+-            raise ProviderNotConfigured("M-Pesa isn't set up. Add the MPESA_* settings (see README).")
++    def __init__(self, cfg=None):
++        if cfg is None:
++            from apps.platform_config.services import mpesa_settings
++
++            try:
++                cfg = mpesa_settings()
++            except ImproperlyConfigured as exc:  # saved keys can't be decrypted
++                raise ProviderNotConfigured(str(exc)) from exc
++        if not cfg:
++            raise ProviderNotConfigured(
++                "M-Pesa isn't set up. An administrator can switch it on under Payments, SMS & email > M-Pesa.")
+         self.cfg = cfg
+         self.base = "https://sandbox.safaricom.co.ke" if cfg.get("ENVIRONMENT", "sandbox") == "sandbox" \
+             else "https://api.safaricom.co.ke"
+ 
++    @property
++    def is_sandbox(self):
++        return self.cfg.get("ENVIRONMENT", "sandbox") == "sandbox"
++
++    @staticmethod
++    def _daraja_error(exc):
++        """Daraja explains refusals in a JSON body ({"errorMessage": ...}); surface it."""
++        try:
++            body = json.loads(exc.read() or b"{}")
++            detail = body.get("errorMessage") or body.get("error_description") or body.get("ResultDesc") or ""
++        except (ValueError, AttributeError, OSError):
++            detail = ""
++        return f"M-Pesa answered {exc.code}" + (f": {detail}" if detail else "")
++
+     def _token(self):
+         creds = base64.b64encode(f"{self.cfg['CONSUMER_KEY']}:{self.cfg['CONSUMER_SECRET']}".encode()).decode()
+         req = urllib.request.Request(f"{self.base}/oauth/v1/generate?grant_type=client_credentials",
+                                      headers={"Authorization": f"Basic {creds}"})
+-        with urllib.request.urlopen(req, timeout=20) as res:  # noqa: S310 - fixed Safaricom host
+-            return json.loads(res.read())["access_token"]
++        try:
++            with urllib.request.urlopen(req, timeout=20) as res:  # noqa: S310 - fixed Safaricom host
++                token = json.loads(res.read() or b"{}").get("access_token")
++        except urllib.error.HTTPError as exc:
++            if exc.code in (400, 401):
++                raise ProviderError("M-Pesa refused the consumer key or secret. Check they belong to this "
++                                    f"{'sandbox' if self.is_sandbox else 'live'} app.") from exc
++            raise ProviderError(self._daraja_error(exc)) from exc
++        except (OSError, ValueError) as exc:
++            raise ProviderError(f"Couldn't reach M-Pesa: {exc}") from exc
++        if not token:
++            raise ProviderError("M-Pesa didn't return an access token.")
++        return token
++
++    def check_credentials(self):
++        """Ask Daraja for an access token. Proves the consumer key and secret work; moves no money."""
++        self._token()
++        return True
+ 
+     def _post(self, path, payload):
+         req = urllib.request.Request(
+@@ -85,36 +134,44 @@ class MpesaProvider(PaymentProvider):
+         try:
+             with urllib.request.urlopen(req, timeout=30) as res:  # noqa: S310
+                 return json.loads(res.read())
++        except urllib.error.HTTPError as exc:
++            raise ProviderError(self._daraja_error(exc)) from exc
+         except Exception as exc:  # noqa: BLE001
+             raise ProviderError(f"M-Pesa request failed: {exc}") from exc
+ 
+     def _callback(self, name):
+-        return (f"{self.cfg['CALLBACK_BASE_URL'].rstrip('/')}/api/v1/payments/mpesa/{name}/"
++        return (f"{self.cfg['CALLBACK_BASE_URL'].rstrip('/')}{MPESA_CALLBACK_PATHS[name]}"
+                 f"?token={self.cfg.get('CALLBACK_TOKEN', '')}")
+ 
+     @staticmethod
+     def _msisdn(phone):
+         return phone.lstrip("+")
+ 
+-    def start_collection(self, intent):
++    def stk_push(self, *, phone, amount, account_reference, description="P2P Lend"):
+         ts = datetime.now().strftime("%Y%m%d%H%M%S")
+         password = base64.b64encode(f"{self.cfg['SHORTCODE']}{self.cfg['PASSKEY']}{ts}".encode()).decode()
+         data = self._post("/mpesa/stkpush/v1/processrequest", {
+             "BusinessShortCode": self.cfg["SHORTCODE"], "Password": password, "Timestamp": ts,
+-            "TransactionType": "CustomerPayBillOnline", "Amount": int(intent.amount),
+-            "PartyA": self._msisdn(intent.phone_number), "PartyB": self.cfg["SHORTCODE"],
+-            "PhoneNumber": self._msisdn(intent.phone_number),
++            "TransactionType": self.cfg.get("TRANSACTION_TYPE") or "CustomerPayBillOnline",
++            "Amount": int(amount), "PartyA": self._msisdn(phone),
++            "PartyB": self.cfg.get("PARTY_B") or self.cfg["SHORTCODE"],
++            "PhoneNumber": self._msisdn(phone),
+             "CallBackURL": self._callback("callback"),
+-            "AccountReference": f"P2P{str(intent.pk)[:8]}", "TransactionDesc": "P2P Lend",
++            "AccountReference": account_reference[:12], "TransactionDesc": description[:13],
+         })
+         if str(data.get("ResponseCode")) != "0":
+             raise ProviderError(data.get("errorMessage") or data.get("ResponseDescription") or "M-Pesa refused the request.")
+         return data["CheckoutRequestID"]
+ 
++    def start_collection(self, intent):
++        return self.stk_push(phone=intent.phone_number, amount=intent.amount,
++                             account_reference=f"P2P{str(intent.pk)[:8]}")
++
+     def start_payout(self, intent):
+         for key in ("B2C_INITIATOR", "B2C_SECURITY_CREDENTIAL", "B2C_SHORTCODE"):
+             if not self.cfg.get(key):
+-                raise ProviderNotConfigured("M-Pesa payouts need the MPESA_B2C_* settings.")
++                raise ProviderNotConfigured("M-Pesa payouts aren't set up: add the B2C details under "
++                                            "Payments, SMS & email > M-Pesa.")
+         data = self._post("/mpesa/b2c/v3/paymentrequest", {
+             "OriginatorConversationID": str(intent.pk), "InitiatorName": self.cfg["B2C_INITIATOR"],
+             "SecurityCredential": self.cfg["B2C_SECURITY_CREDENTIAL"], "CommandID": "BusinessPayment",
+@@ -166,8 +223,8 @@ def available_providers():
+     if getattr(settings, "SANDBOX_PAYMENTS_ENABLED", False):
+         result.append({"code": "SANDBOX", "label": "Sandbox (testing, no real money)", "payout": True})
+     try:
+-        MpesaProvider()
+-        result.append({"code": "MPESA", "label": "M-Pesa", "payout": True})
++        mpesa = MpesaProvider()
++        result.append({"code": "MPESA", "label": "M-Pesa (test)" if mpesa.is_sandbox else "M-Pesa", "payout": True})
+     except ProviderNotConfigured:
+         pass
+     result.extend(enabled_gateways())
+diff --git a/apps/payments/views.py b/apps/payments/views.py
+index 18a6a53..e94f9d1 100644
+--- a/apps/payments/views.py
++++ b/apps/payments/views.py
+@@ -6,6 +6,7 @@ payment status, statement CSV, sandbox confirmation.
+ Providers: M-Pesa callbacks (STK push result, B2C result/timeout).
+ Staff: withdrawal approvals, wallet holds, payment list.
+ """
++import hmac
+ import logging
+ 
+ from django.conf import settings
+@@ -24,7 +25,7 @@ from rest_framework.response import Response
+ from rest_framework.permissions import AllowAny
+ 
+ from . import services
+-from .models import Direction, IntentStatus, PaymentIntent, Purpose
++from .models import Direction, IntentStatus, PaymentIntent, Provider, Purpose
+ from .providers import MpesaProvider, ProviderError, ProviderNotConfigured, available_providers
+ 
+ log = logging.getLogger(__name__)
+@@ -190,7 +191,7 @@ class DepositView(APIView):
+ 
+     class Input(IdempotentInput):
+         amount = AmountField()
+-        provider = serializers.ChoiceField(choices=["SANDBOX", "MPESA", "BANK"])
++        provider = serializers.ChoiceField(choices=Provider.values)
+         phone_number = serializers.CharField(max_length=20, required=False, allow_blank=True, default="")
+         loan_id = serializers.UUIDField(required=False, allow_null=True,
+                                         help_text="Set to repay a loan straight from this deposit.")
+@@ -223,7 +224,7 @@ class WithdrawView(APIView):
+ 
+     class Input(IdempotentInput):
+         amount = AmountField()
+-        provider = serializers.ChoiceField(choices=["SANDBOX", "MPESA", "BANK"])
++        provider = serializers.ChoiceField(choices=Provider.values)
+ 
+     @extend_schema(tags=["wallet"], request=Input)
+     def post(self, request):
+@@ -279,15 +280,29 @@ class SandboxConfirmView(APIView):
+ # --- M-Pesa callbacks ---------------------------------------------------------------------
+ 
+ class _MpesaCallback(APIView):
+-    """Daraja posts here. Guarded by a secret token in the URL (MPESA_CALLBACK_TOKEN)."""
++    """
++    Daraja posts here. Guarded by a secret token in the URL: the one generated
++    for the sandbox or live settings in the admin screen, or MPESA_CALLBACK_TOKEN.
++    """
+ 
+     permission_classes = [AllowAny]
+     authentication_classes: list = []
+     throttle_classes: list = []
+ 
+     def _check(self, request):
+-        expected = settings.MPESA.get("CALLBACK_TOKEN", "")
+-        return bool(expected) and request.query_params.get("token") == expected
++        from django.core.exceptions import ImproperlyConfigured
++
++        from apps.platform_config.services import mpesa_callback_tokens
++
++        given = request.query_params.get("token") or ""
++        if not given:
++            return False
++        try:
++            expected = mpesa_callback_tokens()
++        except ImproperlyConfigured:
++            log.error("M-Pesa callback tokens can't be decrypted; check FIELD_ENCRYPTION_KEY")
++            return False
++        return any(hmac.compare_digest(given.encode(), token.encode()) for token in expected)
+ 
+     def _ack(self):
+         return ok({"ResultCode": 0, "ResultDesc": "Accepted"})
+diff --git a/apps/platform_config/mailer.py b/apps/platform_config/mailer.py
+new file mode 100644
+index 0000000..fdda8f3
+--- /dev/null
++++ b/apps/platform_config/mailer.py
+@@ -0,0 +1,77 @@
++"""
++Outgoing email through the mail server saved in Payments, SMS & email > Email.
++
++    send_email("Subject", "Plain text", ["someone@example.com"], html_message="<p>…</p>")
++
++When no mail server is switched on there, Django's own EMAIL_* settings are
++used (the console in development, SMTP from .env in production), so nothing
++changes for a server that is still configured through .env.
++"""
++import logging
++import smtplib
++from email.utils import formataddr
++
++from django.conf import settings
++from django.core.exceptions import ImproperlyConfigured
++from django.core.mail import BadHeaderError, EmailMultiAlternatives, get_connection
++
++log = logging.getLogger("apps.mail")
++
++
++class MailError(RuntimeError):
++    pass
++
++
++def from_address(cfg) -> str:
++    return formataddr((cfg.from_name, cfg.from_email)) if cfg.from_name else cfg.from_email
++
++
++def connection_for(cfg):
++    """An SMTP connection for saved settings. SMTP_EMAIL_BACKEND lets the tests capture mail instead."""
++    return get_connection(
++        getattr(settings, "SMTP_EMAIL_BACKEND", "django.core.mail.backends.smtp.EmailBackend"),
++        host=cfg.host, port=cfg.port, username=cfg.username or None, password=cfg.secret() or None,
++        use_tls=cfg.security == "TLS", use_ssl=cfg.security == "SSL", timeout=20,
++    )
++
++
++def send_email(subject, body, recipients, *, html_message=None, cfg=None):
++    """
++    Send one email. Uses cfg when given (the admin test button), else the active
++    saved settings, else Django's defaults. Raises MailError when sending fails.
++    """
++    if cfg is None:
++        from .services import active_mail
++
++        cfg = active_mail()
++    try:
++        if cfg is not None:
++            connection, sender = connection_for(cfg), from_address(cfg)
++            reply_to = [cfg.reply_to] if cfg.reply_to else None
++        else:
++            connection, sender, reply_to = None, settings.DEFAULT_FROM_EMAIL, None
++        msg = EmailMultiAlternatives(subject, body, sender, list(recipients), connection=connection,
++                                     reply_to=reply_to)
++        if html_message:
++            msg.attach_alternative(html_message, "text/html")
++        msg.send()
++    except (smtplib.SMTPException, OSError, ImproperlyConfigured, BadHeaderError) as exc:
++        log.error("Email to %s failed: %s", ", ".join(recipients), exc)
++        raise MailError(_explain(exc)) from exc
++
++
++def _explain(exc) -> str:
++    """A short reason an administrator can act on."""
++    if isinstance(exc, smtplib.SMTPAuthenticationError):
++        return "The mail server refused the username or password."
++    if isinstance(exc, smtplib.SMTPSenderRefused):
++        return "The mail server refused the sender address. Use an address this account may send from."
++    if isinstance(exc, smtplib.SMTPRecipientsRefused):
++        return "The mail server refused the recipient address."
++    if isinstance(exc, (smtplib.SMTPServerDisconnected, smtplib.SMTPConnectError)):
++        return "The mail server closed the connection. Check the port and security setting."
++    if isinstance(exc, (ImproperlyConfigured, BadHeaderError)):
++        return str(exc)
++    if isinstance(exc, OSError):
++        return f"Couldn't reach the mail server: {exc}"
++    return f"The mail server answered: {exc}"
+diff --git a/apps/platform_config/migrations/0002_mpesa_and_mail_settings.py b/apps/platform_config/migrations/0002_mpesa_and_mail_settings.py
+new file mode 100644
+index 0000000..16e2930
+--- /dev/null
++++ b/apps/platform_config/migrations/0002_mpesa_and_mail_settings.py
+@@ -0,0 +1,158 @@
++# Generated by Django 5.2.20 on 2026-12-09 13:09
++
++from django.db import migrations, models
++
++
++class Migration(migrations.Migration):
++
++    dependencies = [
++        ("platform_config", "0001_initial"),
++    ]
++
++    operations = [
++        migrations.CreateModel(
++            name="MailSettings",
++            fields=[
++                (
++                    "id",
++                    models.BigAutoField(
++                        auto_created=True,
++                        primary_key=True,
++                        serialize=False,
++                        verbose_name="ID",
++                    ),
++                ),
++                ("is_enabled", models.BooleanField(default=False)),
++                ("host", models.CharField(blank=True, max_length=255)),
++                ("port", models.PositiveIntegerField(default=587)),
++                (
++                    "security",
++                    models.CharField(
++                        choices=[
++                            ("TLS", "STARTTLS (usually port 587)"),
++                            ("SSL", "SSL/TLS (usually port 465)"),
++                            ("NONE", "None (not recommended)"),
++                        ],
++                        default="TLS",
++                        max_length=4,
++                    ),
++                ),
++                ("username", models.CharField(blank=True, max_length=255)),
++                (
++                    "password",
++                    models.TextField(blank=True, help_text="Encrypted at rest."),
++                ),
++                ("from_email", models.EmailField(blank=True, max_length=254)),
++                ("from_name", models.CharField(blank=True, max_length=100)),
++                ("reply_to", models.EmailField(blank=True, max_length=254)),
++                (
++                    "notification_emails",
++                    models.BooleanField(
++                        default=True,
++                        help_text="Also email copies of important notifications (deposits, withdrawals, defaults…).",
++                    ),
++                ),
++                ("updated_at", models.DateTimeField(auto_now=True)),
++            ],
++        ),
++        migrations.CreateModel(
++            name="MpesaConfig",
++            fields=[
++                (
++                    "id",
++                    models.BigAutoField(
++                        auto_created=True,
++                        primary_key=True,
++                        serialize=False,
++                        verbose_name="ID",
++                    ),
++                ),
++                (
++                    "environment",
++                    models.CharField(
++                        choices=[("SANDBOX", "Test (sandbox)"), ("LIVE", "Live")],
++                        max_length=10,
++                        unique=True,
++                    ),
++                ),
++                ("is_active", models.BooleanField(default=False)),
++                (
++                    "account_type",
++                    models.CharField(
++                        choices=[
++                            ("PAYBILL", "Paybill"),
++                            ("TILL", "Buy Goods (till number)"),
++                        ],
++                        default="PAYBILL",
++                        max_length=10,
++                    ),
++                ),
++                (
++                    "shortcode",
++                    models.CharField(
++                        blank=True,
++                        help_text="Paybill number, or for a till the store (head office) number from Daraja.",
++                        max_length=20,
++                    ),
++                ),
++                (
++                    "till_number",
++                    models.CharField(
++                        blank=True,
++                        help_text="Buy Goods only: the till customers pay.",
++                        max_length=20,
++                    ),
++                ),
++                ("consumer_key", models.CharField(blank=True, max_length=255)),
++                (
++                    "consumer_secret",
++                    models.TextField(blank=True, help_text="Encrypted at rest."),
++                ),
++                (
++                    "passkey",
++                    models.TextField(
++                        blank=True,
++                        help_text="Lipa na M-Pesa Online passkey. Encrypted at rest.",
++                    ),
++                ),
++                (
++                    "callback_base_url",
++                    models.URLField(
++                        blank=True,
++                        help_text="Public HTTPS address of this server, e.g. https://trustcircle.co.ke",
++                    ),
++                ),
++                (
++                    "callback_token",
++                    models.TextField(
++                        blank=True,
++                        help_text="Generated. Encrypted at rest. Guards the callback URLs.",
++                    ),
++                ),
++                (
++                    "b2c_shortcode",
++                    models.CharField(
++                        blank=True,
++                        help_text="Shortcode that pays withdrawals (B2C).",
++                        max_length=20,
++                    ),
++                ),
++                (
++                    "b2c_initiator",
++                    models.CharField(
++                        blank=True,
++                        help_text="API operator (initiator) username.",
++                        max_length=100,
++                    ),
++                ),
++                (
++                    "b2c_security_credential",
++                    models.TextField(blank=True, help_text="Encrypted at rest."),
++                ),
++                ("updated_at", models.DateTimeField(auto_now=True)),
++            ],
++            options={
++                "ordering": ["environment"],
++            },
++        ),
++    ]
+diff --git a/apps/platform_config/models.py b/apps/platform_config/models.py
+index 906816a..a7b236b 100644
+--- a/apps/platform_config/models.py
++++ b/apps/platform_config/models.py
+@@ -1,7 +1,8 @@
+ """
+ Settings an administrator changes from the web app: which wallet providers are
+-switched on and their keys, and the TalkSasa SMS account. Secrets are stored
+-encrypted (apps.common.crypto) and are never sent back to the browser.
++switched on and their keys, M-Pesa (Daraja) for sandbox and live, the TalkSasa
++SMS account and the outgoing mail server. Secrets are stored encrypted
++(apps.common.crypto) and are never sent back to the browser.
+ """
+ from django.db import models
+ 
+@@ -59,3 +60,75 @@ class SmsGateway(models.Model):
+ 
+     def key(self) -> str:
+         return decrypt(self.api_key)
++
++
++class MpesaConfig(models.Model):
++    """
++    Safaricom Daraja credentials, one row per environment (sandbox and live), so
++    both can be kept and the administrator can switch between them. At most one
++    row is active; payments use the active one.
++    """
++
++    class AccountType(models.TextChoices):
++        PAYBILL = "PAYBILL", "Paybill"
++        TILL = "TILL", "Buy Goods (till number)"
++
++    environment = models.CharField(max_length=10, choices=PaymentGateway.Environment.choices, unique=True)
++    is_active = models.BooleanField(default=False)
++    account_type = models.CharField(max_length=10, choices=AccountType.choices, default=AccountType.PAYBILL)
++    shortcode = models.CharField(max_length=20, blank=True,
++                                 help_text="Paybill number, or for a till the store (head office) number from Daraja.")
++    till_number = models.CharField(max_length=20, blank=True, help_text="Buy Goods only: the till customers pay.")
++    consumer_key = models.CharField(max_length=255, blank=True)
++    consumer_secret = models.TextField(blank=True, help_text="Encrypted at rest.")
++    passkey = models.TextField(blank=True, help_text="Lipa na M-Pesa Online passkey. Encrypted at rest.")
++    callback_base_url = models.URLField(max_length=200, blank=True,
++                                        help_text="Public HTTPS address of this server, e.g. https://trustcircle.co.ke")
++    callback_token = models.TextField(blank=True, help_text="Generated. Encrypted at rest. Guards the callback URLs.")
++    b2c_shortcode = models.CharField(max_length=20, blank=True, help_text="Shortcode that pays withdrawals (B2C).")
++    b2c_initiator = models.CharField(max_length=100, blank=True, help_text="API operator (initiator) username.")
++    b2c_security_credential = models.TextField(blank=True, help_text="Encrypted at rest.")
++    updated_at = models.DateTimeField(auto_now=True)
++
++    class Meta:
++        ordering = ["environment"]
++
++    def __str__(self):
++        return f"M-Pesa ({self.get_environment_display()})"
++
++    def secret(self) -> str:
++        return decrypt(self.consumer_secret)
++
++    def pass_key(self) -> str:
++        return decrypt(self.passkey)
++
++    def token(self) -> str:
++        return decrypt(self.callback_token)
++
++    def security_credential(self) -> str:
++        return decrypt(self.b2c_security_credential)
++
++
++class MailSettings(models.Model):
++    """A single row (pk=1): the SMTP server used for verification codes and notification emails."""
++
++    class Security(models.TextChoices):
++        TLS = "TLS", "STARTTLS (usually port 587)"
++        SSL = "SSL", "SSL/TLS (usually port 465)"
++        NONE = "NONE", "None (not recommended)"
++
++    is_enabled = models.BooleanField(default=False)
++    host = models.CharField(max_length=255, blank=True)
++    port = models.PositiveIntegerField(default=587)
++    security = models.CharField(max_length=4, choices=Security.choices, default=Security.TLS)
++    username = models.CharField(max_length=255, blank=True)
++    password = models.TextField(blank=True, help_text="Encrypted at rest.")
++    from_email = models.EmailField(blank=True)
++    from_name = models.CharField(max_length=100, blank=True)
++    reply_to = models.EmailField(blank=True)
++    notification_emails = models.BooleanField(
++        default=True, help_text="Also email copies of important notifications (deposits, withdrawals, defaults…).")
++    updated_at = models.DateTimeField(auto_now=True)
++
++    def secret(self) -> str:
++        return decrypt(self.password)
+diff --git a/apps/platform_config/services.py b/apps/platform_config/services.py
+index 1b3fa1e..590908e 100644
+--- a/apps/platform_config/services.py
++++ b/apps/platform_config/services.py
+@@ -1,11 +1,18 @@
+-"""Saving gateway and SMS settings. Every change is written to the audit trail, without secret values."""
++"""
++Saving gateway, M-Pesa, SMS and mail settings. Every change is written to the
++audit trail, without secret values.
++"""
++import secrets
++from urllib.parse import urlparse
++
++from django.conf import settings
+ from django.db import transaction
+ 
+ from apps.audit import services as audit
+ from apps.common.crypto import encrypt
+ from apps.common.exceptions import BusinessRuleViolation
+ 
+-from .models import PaymentGateway, SmsGateway
++from .models import MailSettings, MpesaConfig, PaymentGateway, SmsGateway
+ 
+ GATEWAY_NOTES = {
+     "INTASEND": "Collects deposits by M-Pesa STK push and card. Copy the secret key from the IntaSend dashboard "
+@@ -98,3 +105,238 @@ def active_sms():
+     """The SMS account to use, or None when SMS is switched off or unfinished."""
+     s = SmsGateway.objects.filter(pk=1, is_enabled=True).first()
+     return s if s and s.api_key and s.sender_id else None
++
++
++# --- M-Pesa (Safaricom Daraja) -----------------------------------------------------------------
++
++MPESA_MODES = ("OFF", "SANDBOX", "LIVE")
++# Daraja refuses callback URLs that contain these words (in any case).
++DARAJA_BLOCKED_WORDS = ("mpesa", "m-pesa", "safaricom", "exec", "exe", "cmd", "cme", "sql", "query")
++MPESA_SECRETS = ("consumer_secret", "passkey", "b2c_security_credential")
++MPESA_PLAIN = ("account_type", "shortcode", "till_number", "consumer_key", "callback_base_url",
++               "b2c_shortcode", "b2c_initiator")
++
++
++def mpesa_rows():
++    """The sandbox and live rows, saved or not, in that order."""
++    saved = {m.environment: m for m in MpesaConfig.objects.all()}
++    return [saved.get(env) or MpesaConfig(environment=env) for env in PaymentGateway.Environment.values]
++
++
++def mpesa_url_problems(url, environment):
++    if not url:
++        return []
++    problems = []
++    parsed = urlparse(url)
++    if environment == PaymentGateway.Environment.LIVE and parsed.scheme != "https":
++        problems.append("Safaricom only calls HTTPS addresses on live")
++    blocked = [w for w in DARAJA_BLOCKED_WORDS if w in url.lower()]
++    if blocked:
++        problems.append(f"Safaricom rejects callback addresses containing \"{blocked[0]}\"")
++    return problems
++
++
++def mpesa_problems(m):
++    """What stops this environment from taking deposits (STK push)."""
++    problems = []
++    if not m.consumer_key:
++        problems.append("the consumer key is missing")
++    if not m.consumer_secret:
++        problems.append("the consumer secret is missing")
++    if not m.shortcode:
++        problems.append("the business shortcode is missing")
++    if m.account_type == MpesaConfig.AccountType.TILL and not m.till_number:
++        problems.append("the till number is missing")
++    if not m.passkey:
++        problems.append("the passkey is missing")
++    if not m.callback_base_url:
++        problems.append("the public address of this server is missing")
++    problems.extend(mpesa_url_problems(m.callback_base_url, m.environment))
++    return problems
++
++
++def mpesa_payout_problems(m):
++    """What stops this environment from paying out withdrawals (B2C). Deposits still work without it."""
++    missing = []
++    if not m.b2c_shortcode:
++        missing.append("the B2C shortcode")
++    if not m.b2c_initiator:
++        missing.append("the initiator name")
++    if not m.b2c_security_credential:
++        missing.append("the security credential")
++    return missing
++
++
++def _mpesa_snapshot(m):
++    return {"environment": m.environment, "is_active": m.is_active, "account_type": m.account_type,
++            "shortcode": m.shortcode, "till_number": m.till_number, "consumer_key": m.consumer_key,
++            "callback_base_url": m.callback_base_url, "b2c_shortcode": m.b2c_shortcode,
++            "b2c_initiator": m.b2c_initiator, "consumer_secret_set": bool(m.consumer_secret),
++            "passkey_set": bool(m.passkey), "b2c_security_credential_set": bool(m.b2c_security_credential)}
++
++
++def _environment(value):
++    env = str(value or "").upper()
++    if env not in PaymentGateway.Environment.values:
++        raise BusinessRuleViolation("Choose sandbox or live.", code="unknown_environment")
++    return env
++
++
++@transaction.atomic
++def save_mpesa(environment, data, *, actor, request=None):
++    env = _environment(environment)
++    m = MpesaConfig.objects.select_for_update().filter(environment=env).first() or MpesaConfig(environment=env)
++    before = _mpesa_snapshot(m)
++    for name in MPESA_PLAIN:
++        if name in data:
++            setattr(m, name, (data[name] or "").strip())
++    # A blank secret means "keep the one already saved".
++    for name in MPESA_SECRETS:
++        if data.get(name):
++            setattr(m, name, encrypt(data[name].strip()))
++    if not m.callback_token:
++        # Hex only: Daraja rejects callback URLs containing words such as "exe" or "sql".
++        m.callback_token = encrypt(secrets.token_hex(24))
++    problems = mpesa_problems(m)
++    if m.is_active and problems:
++        raise BusinessRuleViolation(
++            "M-Pesa is using these settings, so they must stay complete: " + "; ".join(problems) + ".",
++            code="incomplete_settings")
++    m.save()
++    audit.record(action="config.mpesa_updated", entity_type="MpesaConfig", entity_id=m.pk, actor=actor,
++                 before=before, after=_mpesa_snapshot(m), request=request)
++    return m
++
++
++@transaction.atomic
++def set_mpesa_mode(mode, *, actor, request=None):
++    """Switch M-Pesa off, or on with the sandbox or the live credentials."""
++    mode = str(mode or "").upper()
++    if mode not in MPESA_MODES:
++        raise BusinessRuleViolation("Choose Off, Sandbox or Live.", code="unknown_mode")
++    rows = {m.environment: m for m in MpesaConfig.objects.select_for_update()}
++    before = next((env for env, m in rows.items() if m.is_active), "OFF")
++    if mode != "OFF":
++        m = rows.get(mode)
++        if m is None:
++            raise BusinessRuleViolation(f"Save the {mode.lower()} credentials first.", code="incomplete_settings")
++        problems = mpesa_problems(m)
++        if problems:
++            raise BusinessRuleViolation(
++                f"Can't use the {mode.lower()} settings yet: " + "; ".join(problems) + ".",
++                code="incomplete_settings")
++    for env, m in rows.items():
++        should = env == mode
++        if m.is_active != should:
++            m.is_active = should
++            m.save(update_fields=["is_active", "updated_at"])
++    audit.record(action="config.mpesa_mode_changed", entity_type="MpesaConfig", entity_id="mode", actor=actor,
++                 before={"mode": before}, after={"mode": mode}, request=request)
++    return mode
++
++
++def mpesa_mode():
++    m = MpesaConfig.objects.filter(is_active=True).first()
++    return m.environment if m else "OFF"
++
++
++def env_mpesa_settings():
++    """The MPESA_* values from .env, or None when they're incomplete."""
++    cfg = getattr(settings, "MPESA", {}) or {}
++    required = ("CONSUMER_KEY", "CONSUMER_SECRET", "SHORTCODE", "PASSKEY", "CALLBACK_BASE_URL", "CALLBACK_TOKEN")
++    if not all(cfg.get(k) for k in required):
++        return None
++    env = "sandbox" if str(cfg.get("ENVIRONMENT", "sandbox")).lower() == "sandbox" else "production"
++    return {**cfg, "ENVIRONMENT": env, "TRANSACTION_TYPE": "CustomerPayBillOnline", "PARTY_B": cfg["SHORTCODE"],
++            "SOURCE": "env"}
++
++
++def mpesa_settings_from(m):
++    """A saved row as the dictionary the M-Pesa provider reads."""
++    till = m.account_type == MpesaConfig.AccountType.TILL
++    return {
++        "ENVIRONMENT": "sandbox" if m.environment == PaymentGateway.Environment.SANDBOX else "production",
++        "CONSUMER_KEY": m.consumer_key, "CONSUMER_SECRET": m.secret(), "SHORTCODE": m.shortcode,
++        "PASSKEY": m.pass_key(), "CALLBACK_BASE_URL": m.callback_base_url, "CALLBACK_TOKEN": m.token(),
++        "TRANSACTION_TYPE": "CustomerBuyGoodsOnline" if till else "CustomerPayBillOnline",
++        "PARTY_B": m.till_number if till else m.shortcode,
++        "B2C_SHORTCODE": m.b2c_shortcode, "B2C_INITIATOR": m.b2c_initiator,
++        "B2C_SECURITY_CREDENTIAL": m.security_credential(), "SOURCE": m.environment,
++    }
++
++
++def mpesa_settings():
++    """
++    What M-Pesa payments use: the environment switched on in the admin screen,
++    otherwise the MPESA_* values in .env, otherwise None (M-Pesa unavailable).
++    """
++    m = MpesaConfig.objects.filter(is_active=True).first()
++    if m is not None and not mpesa_problems(m):
++        return mpesa_settings_from(m)
++    return env_mpesa_settings()
++
++
++def mpesa_callback_tokens():
++    """Every token a genuine Daraja callback may carry. Both environments count, so a sandbox
++    payment still in flight settles after switching to live."""
++    tokens = [m.token() for m in MpesaConfig.objects.exclude(callback_token="")]
++    env_token = (getattr(settings, "MPESA", {}) or {}).get("CALLBACK_TOKEN", "")
++    return [t for t in [*tokens, env_token] if t]
++
++
++# --- Outgoing mail ---------------------------------------------------------------------------
++
++def mail_settings():
++    obj, _ = MailSettings.objects.get_or_create(pk=1)
++    return obj
++
++
++def mail_problems(m):
++    problems = []
++    if not m.host:
++        problems.append("the mail server is missing")
++    if not m.port:
++        problems.append("the port is missing")
++    if not m.from_email:
++        problems.append("the sender address is missing")
++    if m.username and not m.password:
++        problems.append("the password is missing")
++    return problems
++
++
++def _mail_snapshot(m):
++    return {"is_enabled": m.is_enabled, "host": m.host, "port": m.port, "security": m.security,
++            "username": m.username, "from_email": m.from_email, "from_name": m.from_name, "reply_to": m.reply_to,
++            "notification_emails": m.notification_emails, "password_set": bool(m.password)}
++
++
++@transaction.atomic
++def save_mail(data, *, actor, request=None):
++    m = MailSettings.objects.select_for_update().get_or_create(pk=1)[0]
++    before = _mail_snapshot(m)
++    for name in ("host", "security", "username", "from_email", "from_name", "reply_to"):
++        if name in data:
++            setattr(m, name, (data[name] or "").strip())
++    for name in ("port", "notification_emails"):
++        if name in data:
++            setattr(m, name, data[name])
++    if data.get("clear_password"):
++        m.password = ""
++    elif data.get("password"):
++        m.password = encrypt(data["password"])
++    if "is_enabled" in data:
++        m.is_enabled = data["is_enabled"]
++    problems = mail_problems(m)
++    if m.is_enabled and problems:
++        raise BusinessRuleViolation("Can't switch email on yet: " + "; ".join(problems) + ".",
++                                    code="incomplete_settings")
++    m.save()
++    audit.record(action="config.mail_updated", entity_type="MailSettings", entity_id=m.pk, actor=actor,
++                 before=before, after=_mail_snapshot(m), request=request)
++    return m
++
++
++def active_mail():
++    """The mail server to use, or None to fall back to the server's EMAIL_* settings."""
++    m = MailSettings.objects.filter(pk=1, is_enabled=True).first()
++    return m if m and not mail_problems(m) else None
+diff --git a/apps/platform_config/talksasa.py b/apps/platform_config/talksasa.py
+index cd979b8..9a0cd57 100644
+--- a/apps/platform_config/talksasa.py
++++ b/apps/platform_config/talksasa.py
+@@ -1,11 +1,13 @@
+ """
+ TalkSasa bulk SMS over its REST API.
+ 
+-The base URL, sender ID and API key are set in Configuration > Payments & SMS.
++The base URL, sender ID and API key are set in Payments, SMS & email > SMS.
+ Requests use the v3 API: POST <base_url>/sms/send with a bearer token and the
+-fields recipient, sender_id, type ("plain") and message. Check these names
+-against the API page in your TalkSasa dashboard before going live; the test
+-button in the admin screen sends one real message so you can confirm them.
++fields recipient, sender_id, type ("plain") and message. TalkSasa can answer
++HTTP 200 with {"status": "error", "message": ...}, so the body is checked too.
++"Check connection" calls GET <base_url>/balance, which only needs a valid key.
++The test button in the admin screen sends one real message so you can confirm
++delivery before switching SMS on.
+ """
+ import json
+ import logging
+@@ -19,25 +21,43 @@ class SmsError(RuntimeError):
+     pass
+ 
+ 
+-def _post(cfg, path, payload):
++def _request(cfg, method, path, payload=None):
+     req = urllib.request.Request(
+         cfg.base_url.rstrip("/") + "/" + path,
+-        data=json.dumps(payload).encode(),
+-        method="POST",
++        data=json.dumps(payload).encode() if payload is not None else None,
++        method=method,
+         headers={"Authorization": f"Bearer {cfg.key()}", "Accept": "application/json",
+                  "Content-Type": "application/json"},
+     )
+     try:
+         with urllib.request.urlopen(req, timeout=20) as res:  # noqa: S310 - base URL is set by an administrator
+-            return json.loads(res.read() or b"{}")
++            raw = res.read() or b"{}"
+     except urllib.error.HTTPError as exc:  # must come before OSError: HTTPError is a subclass of it
+-        raise SmsError(f"TalkSasa answered {exc.code}: {exc.read().decode(errors='replace')[:200]}") from exc
++        detail = exc.read().decode(errors="replace")[:200]
++        if exc.code in (401, 403):
++            raise SmsError("TalkSasa refused the API key. Copy it again from your TalkSasa account.") from exc
++        raise SmsError(f"TalkSasa answered {exc.code}: {_message(detail) or detail}") from exc
+     except OSError as exc:
+         raise SmsError(f"Couldn't reach TalkSasa: {exc}") from exc
++    try:
++        data = json.loads(raw)
++    except ValueError as exc:
++        raise SmsError("TalkSasa sent a reply that isn't JSON. Check the API address.") from exc
++    if isinstance(data, dict) and str(data.get("status", "")).lower() == "error":
++        raise SmsError(f"TalkSasa refused the request: {data.get('message') or 'no reason given'}")
++    return data
++
++
++def _message(text):
++    try:
++        data = json.loads(text)
++    except ValueError:
++        return ""
++    return data.get("message", "") if isinstance(data, dict) else ""
+ 
+ 
+ def send_one(cfg, phone: str, message: str) -> dict:
+-    return _post(cfg, "sms/send", {
++    return _request(cfg, "POST", "sms/send", {
+         "recipient": phone.lstrip("+"),
+         "sender_id": cfg.sender_id,
+         "type": "plain",
+@@ -45,6 +65,18 @@ def send_one(cfg, phone: str, message: str) -> dict:
+     })
+ 
+ 
++def check_account(cfg) -> dict:
++    """Confirm the API key works and report the account balance when TalkSasa gives one."""
++    data = _request(cfg, "GET", "balance")
++    info = data.get("data") if isinstance(data, dict) else None
++    balance = None
++    if isinstance(info, dict):
++        balance = info.get("remaining_balance") or info.get("balance") or info.get("remaining_units")
++    elif isinstance(info, (str, int, float)):
++        balance = info
++    return {"ok": True, "balance": balance}
++
++
+ def send_bulk(cfg, phones, message: str) -> dict:
+     """Send one message to many numbers. Failures are reported per number, not raised."""
+     sent, failed = 0, []
+diff --git a/apps/platform_config/urls.py b/apps/platform_config/urls.py
+index b208098..0c57fcd 100644
+--- a/apps/platform_config/urls.py
++++ b/apps/platform_config/urls.py
+@@ -5,6 +5,14 @@ from . import views
+ urlpatterns = [
+     path("admin/integrations/", views.IntegrationsView.as_view(), name="admin-integrations"),
+     path("admin/integrations/gateways/<str:code>/", views.GatewayView.as_view(), name="admin-integration-gateway"),
++    path("admin/integrations/mpesa/", views.MpesaModeView.as_view(), name="admin-integration-mpesa"),
++    path("admin/integrations/mpesa/<str:environment>/", views.MpesaEnvironmentView.as_view(),
++         name="admin-integration-mpesa-env"),
++    path("admin/integrations/mpesa/<str:environment>/test/", views.MpesaTestView.as_view(),
++         name="admin-integration-mpesa-test"),
+     path("admin/integrations/sms/", views.SmsView.as_view(), name="admin-integration-sms"),
+     path("admin/integrations/sms/test/", views.SmsTestView.as_view(), name="admin-integration-sms-test"),
++    path("admin/integrations/sms/check/", views.SmsCheckView.as_view(), name="admin-integration-sms-check"),
++    path("admin/integrations/mail/", views.MailView.as_view(), name="admin-integration-mail"),
++    path("admin/integrations/mail/test/", views.MailTestView.as_view(), name="admin-integration-mail-test"),
+ ]
+diff --git a/apps/platform_config/views.py b/apps/platform_config/views.py
+index ae1b8c7..fed09c2 100644
+--- a/apps/platform_config/views.py
++++ b/apps/platform_config/views.py
+@@ -1,8 +1,10 @@
+ """
+-Administrator screens for wallet providers and SMS. Requires admin.config.manage
+-(super administrators). Secret values are write-only: the API only reports
+-whether they are set.
++Administrator screens for M-Pesa, the other wallet providers, SMS and email.
++Requires admin.config.manage (super administrators). Secret values are
++write-only: the API only reports whether they are set.
+ """
++from django.conf import settings
++from django.core.exceptions import ImproperlyConfigured
+ from drf_spectacular.utils import extend_schema
+ from rest_framework import serializers
+ from rest_framework.views import APIView
+@@ -12,8 +14,11 @@ from apps.common.exceptions import BusinessRuleViolation
+ from apps.common.permissions import HasPlatformPermission
+ 
+ from . import services
+-from .models import PaymentGateway
+-from .talksasa import send_bulk
++from .models import MailSettings, MpesaConfig, PaymentGateway
++from .talksasa import SmsError, check_account, send_bulk
++
++DIGITS = r"^\d*$"
++ONE_LINE = r"^[^\r\n]*$"
+ 
+ 
+ class GatewaySettingsSerializer(serializers.Serializer):
+@@ -25,6 +30,32 @@ class GatewaySettingsSerializer(serializers.Serializer):
+     webhook_secret = serializers.CharField(max_length=500, required=False, allow_blank=True, write_only=True)
+ 
+ 
++class MpesaModeSerializer(serializers.Serializer):
++    mode = serializers.ChoiceField(choices=services.MPESA_MODES)
++
++
++class MpesaSettingsSerializer(serializers.Serializer):
++    account_type = serializers.ChoiceField(choices=MpesaConfig.AccountType.choices, required=False)
++    shortcode = serializers.RegexField(DIGITS, max_length=20, required=False, allow_blank=True,
++                                       error_messages={"invalid": "Digits only."})
++    till_number = serializers.RegexField(DIGITS, max_length=20, required=False, allow_blank=True,
++                                         error_messages={"invalid": "Digits only."})
++    consumer_key = serializers.CharField(max_length=255, required=False, allow_blank=True)
++    consumer_secret = serializers.CharField(max_length=500, required=False, allow_blank=True, write_only=True)
++    passkey = serializers.CharField(max_length=500, required=False, allow_blank=True, write_only=True)
++    callback_base_url = serializers.URLField(max_length=200, required=False, allow_blank=True)
++    b2c_shortcode = serializers.RegexField(DIGITS, max_length=20, required=False, allow_blank=True,
++                                           error_messages={"invalid": "Digits only."})
++    b2c_initiator = serializers.CharField(max_length=100, required=False, allow_blank=True)
++    b2c_security_credential = serializers.CharField(max_length=4000, required=False, allow_blank=True,
++                                                    write_only=True)
++
++
++class MpesaTestSerializer(serializers.Serializer):
++    phone = serializers.CharField(max_length=20, required=False, allow_blank=True, default="",
++                                  help_text="Leave empty to only check the keys. With a number, sends a KES 1 prompt.")
++
++
+ class SmsSettingsSerializer(serializers.Serializer):
+     is_enabled = serializers.BooleanField(required=False)
+     base_url = serializers.URLField(max_length=200, required=False)
+@@ -37,6 +68,26 @@ class SmsTestSerializer(serializers.Serializer):
+     message = serializers.CharField(max_length=480)
+ 
+ 
++class MailSettingsSerializer(serializers.Serializer):
++    is_enabled = serializers.BooleanField(required=False)
++    host = serializers.RegexField(r"^[A-Za-z0-9.-]*$", max_length=255, required=False, allow_blank=True,
++                                  error_messages={"invalid": "Just the server name, e.g. smtp.gmail.com."})
++    port = serializers.IntegerField(min_value=1, max_value=65535, required=False)
++    security = serializers.ChoiceField(choices=MailSettings.Security.choices, required=False)
++    username = serializers.CharField(max_length=255, required=False, allow_blank=True)
++    password = serializers.CharField(max_length=500, required=False, allow_blank=True, write_only=True,
++                                     trim_whitespace=False)
++    clear_password = serializers.BooleanField(required=False, write_only=True)
++    from_email = serializers.EmailField(required=False, allow_blank=True)
++    from_name = serializers.RegexField(ONE_LINE, max_length=100, required=False, allow_blank=True)
++    reply_to = serializers.EmailField(required=False, allow_blank=True)
++    notification_emails = serializers.BooleanField(required=False)
++
++
++class MailTestSerializer(serializers.Serializer):
++    to = serializers.EmailField()
++
++
+ def gateway_out(g):
+     return {
+         "code": g.code, "label": g.get_code_display(), "is_enabled": g.is_enabled,
+@@ -47,27 +98,70 @@ def gateway_out(g):
+     }
+ 
+ 
++def mpesa_env_out(m):
++    from apps.payments.providers import MPESA_CALLBACK_PATHS
++
++    base = m.callback_base_url.rstrip("/")
++    return {
++        "environment": m.environment, "label": m.get_environment_display(), "saved": bool(m.pk),
++        "is_active": m.is_active, "account_type": m.account_type, "shortcode": m.shortcode,
++        "till_number": m.till_number, "consumer_key": m.consumer_key, "callback_base_url": m.callback_base_url,
++        "b2c_shortcode": m.b2c_shortcode, "b2c_initiator": m.b2c_initiator,
++        "consumer_secret_set": bool(m.consumer_secret), "passkey_set": bool(m.passkey),
++        "b2c_security_credential_set": bool(m.b2c_security_credential),
++        "problems": services.mpesa_problems(m), "payout_missing": services.mpesa_payout_problems(m),
++        # Shown for reference only; the secret token is added when requests are sent and is never displayed.
++        "callback_urls": {"payments": base + MPESA_CALLBACK_PATHS["callback"],
++                          "payouts": base + MPESA_CALLBACK_PATHS["b2c-result"]} if base else None,
++        "updated_at": m.updated_at,
++    }
++
++
++def mpesa_out():
++    env_cfg = services.env_mpesa_settings()
++    return {
++        "mode": services.mpesa_mode(),
++        "env_fallback": ({"environment": env_cfg["ENVIRONMENT"], "shortcode": env_cfg["SHORTCODE"]}
++                         if env_cfg else None),
++        "environments": [mpesa_env_out(m) for m in services.mpesa_rows()],
++    }
++
++
+ def sms_out(s):
+     return {"is_enabled": s.is_enabled, "base_url": s.base_url, "sender_id": s.sender_id,
+             "api_key_set": bool(s.api_key)}
+ 
+ 
+-class IntegrationsView(APIView):
++def mail_out(m):
++    backend = getattr(settings, "EMAIL_BACKEND", "")
++    return {
++        "is_enabled": m.is_enabled, "host": m.host, "port": m.port, "security": m.security,
++        "username": m.username, "password_set": bool(m.password), "from_email": m.from_email,
++        "from_name": m.from_name, "reply_to": m.reply_to, "notification_emails": m.notification_emails,
++        "problems": services.mail_problems(m),
++        # What happens while this is off: "console" (printed in the server log), "smtp" (.env settings), ...
++        "fallback": backend.rsplit(".", 2)[-2] if backend.count(".") >= 2 else backend,
++        "fallback_from": settings.DEFAULT_FROM_EMAIL,
++    }
++
++
++class _ConfigView(APIView):
+     permission_classes = [HasPlatformPermission]
+     required_permission = "admin.config.manage"
+ 
++
++class IntegrationsView(_ConfigView):
+     @extend_schema(tags=["configuration"])
+     def get(self, request):
+         return ok({
++            "mpesa": mpesa_out(),
+             "gateways": [gateway_out(g) for g in services.gateway_rows()],
+             "sms": sms_out(services.sms_settings()),
++            "mail": mail_out(services.mail_settings()),
+         })
+ 
+ 
+-class GatewayView(APIView):
+-    permission_classes = [HasPlatformPermission]
+-    required_permission = "admin.config.manage"
+-
++class GatewayView(_ConfigView):
+     @extend_schema(tags=["configuration"], request=GatewaySettingsSerializer)
+     def put(self, request, code):
+         serializer = GatewaySettingsSerializer(data=request.data, partial=True)
+@@ -76,10 +170,72 @@ class GatewayView(APIView):
+         return ok(gateway_out(g))
+ 
+ 
+-class SmsView(APIView):
+-    permission_classes = [HasPlatformPermission]
+-    required_permission = "admin.config.manage"
++class MpesaModeView(_ConfigView):
++    """Switch M-Pesa off, or on with the sandbox or live credentials."""
++
++    @extend_schema(tags=["configuration"], request=MpesaModeSerializer)
++    def put(self, request):
++        serializer = MpesaModeSerializer(data=request.data)
++        serializer.is_valid(raise_exception=True)
++        services.set_mpesa_mode(serializer.validated_data["mode"], actor=request.user, request=request)
++        return ok(mpesa_out())
++
++
++class MpesaEnvironmentView(_ConfigView):
++    """Save the sandbox or live credentials. Blank secrets keep the saved ones."""
++
++    @extend_schema(tags=["configuration"], request=MpesaSettingsSerializer)
++    def put(self, request, environment):
++        serializer = MpesaSettingsSerializer(data=request.data, partial=True)
++        serializer.is_valid(raise_exception=True)
++        m = services.save_mpesa(environment, serializer.validated_data, actor=request.user, request=request)
++        return ok(mpesa_env_out(m))
+ 
++
++class MpesaTestView(_ConfigView):
++    """
++    Check saved credentials for one environment, whether or not it is in use.
++    Without a phone number, asks Daraja for an access token (moves no money).
++    With one, sends a KES 1 payment prompt to that phone.
++    """
++
++    @extend_schema(tags=["configuration"], request=MpesaTestSerializer)
++    def post(self, request, environment):
++        from apps.common.phone import normalize_phone
++        from apps.payments.providers import MpesaProvider, ProviderError
++
++        serializer = MpesaTestSerializer(data=request.data)
++        serializer.is_valid(raise_exception=True)
++        env = str(environment).upper()
++        m = MpesaConfig.objects.filter(environment=env).first()
++        if m is None or not (m.consumer_key and m.consumer_secret):
++            raise BusinessRuleViolation("Save the consumer key and secret first.", code="incomplete_settings")
++        phone = serializer.validated_data["phone"].strip()
++        if phone:
++            try:
++                phone = normalize_phone(phone)
++            except Exception as exc:  # noqa: BLE001
++                raise BusinessRuleViolation("Enter a valid Kenyan phone number.", code="invalid_phone") from exc
++            problems = services.mpesa_problems(m)
++            if problems:
++                raise BusinessRuleViolation("Finish these first: " + "; ".join(problems) + ".",
++                                            code="incomplete_settings")
++        try:
++            provider = MpesaProvider(services.mpesa_settings_from(m))
++            if not phone:
++                provider.check_credentials()
++                return ok({"ok": True, "message": f"Connected to the {m.get_environment_display().lower()} "
++                                                  "M-Pesa API. The consumer key and secret work."})
++            reference = provider.stk_push(phone=phone, amount=1, account_reference="TEST", description="Test")
++        except ProviderError as exc:
++            raise BusinessRuleViolation(str(exc), code="mpesa_error") from exc
++        except ImproperlyConfigured as exc:
++            raise BusinessRuleViolation(str(exc), code="cannot_decrypt") from exc
++        return ok({"ok": True, "reference": reference,
++                   "message": f"Payment prompt for KES 1 sent to {phone}. Enter the PIN on that phone to finish."})
++
++
++class SmsView(_ConfigView):
+     @extend_schema(tags=["configuration"], request=SmsSettingsSerializer)
+     def put(self, request):
+         serializer = SmsSettingsSerializer(data=request.data, partial=True)
+@@ -88,17 +244,71 @@ class SmsView(APIView):
+         return ok(sms_out(s))
+ 
+ 
+-class SmsTestView(APIView):
+-    """Sends one message to each number listed, through the saved TalkSasa account."""
++def _saved_sms():
++    s = services.sms_settings()
++    if not s.api_key or not s.sender_id:
++        raise BusinessRuleViolation("Save the API key and sender ID first.", code="sms_incomplete")
++    return s
+ 
+-    permission_classes = [HasPlatformPermission]
+-    required_permission = "admin.config.manage"
++
++class SmsTestView(_ConfigView):
++    """Sends one message to each number listed, through the saved TalkSasa account (on or not yet)."""
+ 
+     @extend_schema(tags=["configuration"], request=SmsTestSerializer)
+     def post(self, request):
+         serializer = SmsTestSerializer(data=request.data)
+         serializer.is_valid(raise_exception=True)
+-        cfg = services.active_sms()
+-        if cfg is None:
+-            raise BusinessRuleViolation("Switch SMS on and save the API key and sender ID first.", code="sms_off")
+-        return ok(send_bulk(cfg, serializer.validated_data["phones"], serializer.validated_data["message"]))
++        cfg = _saved_sms()
++        try:
++            return ok(send_bulk(cfg, serializer.validated_data["phones"], serializer.validated_data["message"]))
++        except ImproperlyConfigured as exc:
++            raise BusinessRuleViolation(str(exc), code="cannot_decrypt") from exc
++
++
++class SmsCheckView(_ConfigView):
++    """Confirms the saved TalkSasa API key works, and shows the balance when TalkSasa reports one."""
++
++    @extend_schema(tags=["configuration"], request=None)
++    def post(self, request):
++        s = services.sms_settings()
++        if not s.api_key:
++            raise BusinessRuleViolation("Save the API key first.", code="sms_incomplete")
++        try:
++            return ok(check_account(s))
++        except SmsError as exc:
++            raise BusinessRuleViolation(str(exc), code="sms_error") from exc
++        except ImproperlyConfigured as exc:
++            raise BusinessRuleViolation(str(exc), code="cannot_decrypt") from exc
++
++
++class MailView(_ConfigView):
++    @extend_schema(tags=["configuration"], request=MailSettingsSerializer)
++    def put(self, request):
++        serializer = MailSettingsSerializer(data=request.data, partial=True)
++        serializer.is_valid(raise_exception=True)
++        m = services.save_mail(serializer.validated_data, actor=request.user, request=request)
++        return ok(mail_out(m))
++
++
++class MailTestView(_ConfigView):
++    """Sends a test email through the saved mail server, whether or not it is switched on yet."""
++
++    @extend_schema(tags=["configuration"], request=MailTestSerializer)
++    def post(self, request):
++        from .mailer import MailError, send_email
++
++        serializer = MailTestSerializer(data=request.data)
++        serializer.is_valid(raise_exception=True)
++        m = services.mail_settings()
++        problems = services.mail_problems(m)
++        if problems:
++            raise BusinessRuleViolation("Save the mail server first: " + "; ".join(problems) + ".",
++                                        code="incomplete_settings")
++        to = serializer.validated_data["to"]
++        try:
++            send_email("P2P Lend test email",
++                       "This is a test from P2P Lend. Your mail server settings work: verification codes and "
++                       "notifications can be emailed.", [to], cfg=m)
++        except MailError as exc:
++            raise BusinessRuleViolation(str(exc), code="email_failed") from exc
++        return ok({"ok": True, "message": f"Test email sent to {to}. Check the inbox (and the spam folder)."})
+diff --git a/apps/web/static/web/js/routes.js b/apps/web/static/web/js/routes.js
+index 568add7..737d8c6 100644
+--- a/apps/web/static/web/js/routes.js
++++ b/apps/web/static/web/js/routes.js
+@@ -56,7 +56,7 @@ export const ROUTES = [
+   { path: "/statements", title: "Statements", section: "Money", icon: "statement", perm: "statements.view_own", render: statementsView },
+ 
+   // Administration
+-  { path: "/admin/integrations", title: "Payments & SMS", section: "Administration", icon: "wallet", perm: "admin.config.manage", render: adminIntegrationsView },
++  { path: "/admin/integrations", title: "Payments, SMS & email", section: "Administration", icon: "wallet", perm: "admin.config.manage", render: adminIntegrationsView },
+   { path: "/admin/terms", title: "Terms & conditions", section: "Administration", icon: "statement", perm: "admin.config.manage", render: adminTermsView },
+   { path: "/admin/users", title: "Users", section: "Administration", icon: "users", perm: "admin.users.view", render: usersView },
+   { path: "/admin/kyc", title: "KYC review", section: "Administration", icon: "review", perm: "admin.kyc.view", render: adminKycListView },
+diff --git a/apps/web/static/web/js/views/admin-integrations.js b/apps/web/static/web/js/views/admin-integrations.js
+index c029856..9d0059f 100644
+--- a/apps/web/static/web/js/views/admin-integrations.js
++++ b/apps/web/static/web/js/views/admin-integrations.js
+@@ -1,35 +1,230 @@
+-// Configuration > Payments & SMS: wallet providers (IntaSend, Pesapal, Paystack) and the TalkSasa SMS account.
++// Administration > Payments, SMS & email.
++// Tabs: M-Pesa (Daraja sandbox and live), the other wallet providers (IntaSend, Pesapal, Paystack),
++// SMS through TalkSasa, and the mail server used for verification codes and notifications.
+ // Secrets are write-only: the screen shows whether they are saved, never the values.
+ 
+ import { api } from "../api.js";
+-import { $, $$, html, mount, toast } from "../ui.js";
++import { $, $$, formatDateTime, html, mount, toast } from "../ui.js";
+ import { busy, clearFieldErrors, errorBlock, field, loadingBlock, pageHead, showFieldErrors } from "./common.js";
+ 
++const TITLE = "Payments, SMS & email";
++const LEAD = "Connect M-Pesa, the other payment providers, the SMS account and the mail server. Keys are stored encrypted and never shown again.";
++const TABS = [["mpesa", "M-Pesa"], ["providers", "Other providers"], ["sms", "SMS"], ["email", "Email"]];
+ const ENVIRONMENTS = { SANDBOX: "Test (sandbox)", LIVE: "Live" };
++
+ const onOff = (on) => (on ? html`<span class="tag tag--ok">On</span>` : html`<span class="tag">Off</span>`);
+ const yesNo = (value) => html`<select name="is_enabled">
+   <option value="true" ${value ? "selected" : ""}>On</option>
+   <option value="false" ${value ? "" : "selected"}>Off</option>
+ </select>`;
++const secretInput = (name, isSet, placeholder) => html`<input name="${name}" type="password" autocomplete="new-password"
++  placeholder="${isSet ? "Saved. Leave blank to keep it." : placeholder}">`;
++const options = (map, current) => Object.entries(map).map(([k, l]) =>
++  html`<option value="${k}" ${k === current ? "selected" : ""}>${l}</option>`);
+ 
+ export async function adminIntegrationsView(el, ctx) {
+-  mount(el, html`${pageHead("Payments & SMS", "Connect the providers members pay through and the SMS account. Keys are stored encrypted and never shown again.")}${loadingBlock()}`);
++  const tab = TABS.some(([k]) => k === ctx.query.get("tab")) ? ctx.query.get("tab") : "mpesa";
++  mount(el, html`${pageHead(TITLE, LEAD)}${loadingBlock()}`);
+   let data;
+   try {
+     data = await api.get("admin/integrations/");
+   } catch (err) {
+-    mount(el, html`${pageHead("Payments & SMS")}${errorBlock(err)}`);
++    mount(el, html`${pageHead(TITLE)}${errorBlock(err)}`);
+     return;
+   }
+-
+   mount(el, html`
+-    ${pageHead("Payments & SMS", "Connect the providers members pay through and the SMS account. Keys are stored encrypted and never shown again.")}
+-    <div class="stack">
+-      ${data.gateways.map(gatewayPanel)}
+-      ${smsPanel(data.sms)}
+-    </div>`);
++    ${pageHead(TITLE, LEAD)}
++    <nav class="tabs" aria-label="Integrations">${TABS.map(([k, l]) => html`<a class="tabs__tab" href="#/admin/integrations?tab=${k}" ${k === tab ? html`aria-current="page"` : ""}>${l}</a>`)}</nav>
++    <div id="integrations-body"></div>`);
++  const body = $("#integrations-body", el);
++  ({ mpesa: mpesaTab, providers: providersTab, sms: smsTab, email: emailTab })[tab](body, data, ctx);
++}
++
++/** PUT a settings form; field errors go under their inputs, anything else above the button. */
++async function save(form, path, body, ctx, message = "Saved") {
++  clearFieldErrors(form);
++  const err = form.querySelector("[data-error]");
++  err.textContent = "";
++  try {
++    await busy(form.querySelector("button[type=submit]"), "Saving…", () => api.put(path, body));
++    toast(message, "ok");
++    ctx.rerender();
++  } catch (e) {
++    if (!showFieldErrors(form, e)) err.textContent = e.message;
++  }
++}
++
++/** Run a test action and report the outcome in the form's status line. */
++async function runTest(form, button, label, action) {
++  const status = form.querySelector("[data-status]");
++  status.textContent = "";
++  status.className = "small";
++  try {
++    const res = await busy(button, label, action);
++    status.textContent = res.message;
++    status.className = "small ok-text";
++  } catch (e) {
++    status.textContent = e.fieldError?.(Object.keys(e.details || {})[0]) || e.message;
++    status.className = "small bad-text";
++  }
++}
++
++// --- M-Pesa ---------------------------------------------------------------------
++
++const MODE_TEXT = {
++  OFF: ["Off", "Customers can't pay or withdraw by M-Pesa."],
++  SANDBOX: ["Sandbox", "Uses Safaricom's test system. No real money moves; use Daraja's test numbers."],
++  LIVE: ["Live", "Real money. Customers pay to your Paybill or till and withdrawals leave your B2C account."],
++};
++
++function mpesaTab(host, data, ctx) {
++  const m = data.mpesa;
++  const byEnv = Object.fromEntries(m.environments.map((e) => [e.environment, e]));
++  const modeTag = m.mode === "LIVE" ? html`<span class="tag tag--ok">Live</span>`
++    : m.mode === "SANDBOX" ? html`<span class="tag tag--info">Sandbox</span>` : html`<span class="tag">Off</span>`;
++  const fallback = m.env_fallback && m.mode === "OFF"
++    ? html`<p class="notice">M-Pesa is currently running from the server's <code>.env</code> settings (${m.env_fallback.environment}, shortcode ${m.env_fallback.shortcode}). Choose Sandbox or Live here to use the settings below instead.</p>` : "";
++
++  mount(host, html`<div class="stack">
++    <section class="panel" aria-labelledby="mpesa-title">
++      <h2 id="mpesa-title">M-Pesa (Safaricom Daraja) ${modeTag}</h2>
++      <p class="panel__text">Deposits arrive by STK push (a payment prompt on the customer's phone) and withdrawals are paid by B2C. Keep sandbox and live credentials below and switch between them here. Payments already in progress still complete after you switch.</p>
++      ${fallback}
++      <form id="mpesa-mode-form" class="form" novalidate>
++        <fieldset class="choices">
++          <legend>Use</legend>
++          ${["OFF", "SANDBOX", "LIVE"].map((k) => {
++            const env = byEnv[k];
++            const blocked = !env || !env.problems.length ? ""
++              : env.saved ? html` <span class="bad-text">Not ready: ${env.problems.join(", ")}.</span>`
++                : html` <span class="bad-text">Not set up yet: fill in the ${k.toLowerCase()} credentials below.</span>`;
++            const label = k === "OFF" && m.env_fallback ? "Off here (the .env settings apply)" : MODE_TEXT[k][0];
++            return html`<label class="choice"><input type="radio" name="mode" value="${k}" ${k === m.mode ? "checked" : ""}>
++              <span><strong>${label}</strong><small>${MODE_TEXT[k][1]}${blocked}</small></span></label>`;
++          })}
++        </fieldset>
++        <p class="form__error" data-error></p>
++        <div><button class="btn" type="submit">Save</button></div>
++      </form>
++    </section>
++    ${m.environments.map(mpesaPanel)}
++  </div>`);
++
++  const modeForm = $("#mpesa-mode-form", host);
++  modeForm.addEventListener("submit", (ev) => {
++    ev.preventDefault();
++    const mode = modeForm.querySelector("input[name=mode]:checked")?.value || "OFF";
++    if (mode === "LIVE" && m.mode !== "LIVE"
++      && !window.confirm("Switch M-Pesa to live? From now on customers pay and withdraw real money.")) return;
++    save(modeForm, "admin/integrations/mpesa/", { mode }, ctx,
++      mode === "OFF" ? "M-Pesa switched off" : `M-Pesa now uses the ${mode.toLowerCase()} settings`);
++  });
++
++  $$("[data-mpesa-form]", host).forEach((form) => {
++    const env = form.dataset.mpesaForm;
++    const till = form.querySelector("[data-till]");
++    form.account_type.addEventListener("change", () => { till.hidden = form.account_type.value !== "TILL"; });
++    form.addEventListener("submit", (ev) => {
++      ev.preventDefault();
++      const body = {};
++      ["account_type", "shortcode", "till_number", "consumer_key", "callback_base_url", "b2c_shortcode", "b2c_initiator"]
++        .forEach((name) => { body[name] = form[name].value.trim(); });
++      ["consumer_secret", "passkey", "b2c_security_credential"].forEach((name) => {
++        if (form[name].value.trim()) body[name] = form[name].value.trim();
++      });
++      save(form, `admin/integrations/mpesa/${env.toLowerCase()}/`, body, ctx, `${ENVIRONMENTS[env]} settings saved`);
++    });
++  });
++
++  $$("[data-mpesa-test]", host).forEach((form) => {
++    const env = form.dataset.mpesaTest;
++    form.querySelector("[data-check-keys]").addEventListener("click", (ev) =>
++      runTest(form, ev.currentTarget, "Checking…", () => api.post(`admin/integrations/mpesa/${env.toLowerCase()}/test/`, {})));
++    form.addEventListener("submit", (ev) => {
++      ev.preventDefault();
++      const phone = form.phone.value.trim();
++      if (!phone) { form.phone.focus(); return; }
++      if (env === "LIVE" && !window.confirm(`Send a real KES 1 payment prompt to ${phone}?`)) return;
++      runTest(form, form.querySelector("button[type=submit]"), "Sending…",
++        () => api.post(`admin/integrations/mpesa/${env.toLowerCase()}/test/`, { phone }));
++    });
++  });
++}
++
++function mpesaPanel(e) {
++  const live = e.environment === "LIVE";
++  const status = e.is_active ? html`<span class="tag tag--ok">In use</span>`
++    : e.saved && !e.problems.length ? html`<span class="tag tag--info">Ready</span>`
++      : e.saved ? html`<span class="tag tag--warn">Incomplete</span>` : html`<span class="tag">Not set up</span>`;
++  const missing = e.saved && e.problems.length ? html`<p class="notice notice--warn">Still needed before it can be used: ${e.problems.join("; ")}.</p>` : "";
++  const payouts = e.saved && !e.problems.length && e.payout_missing.length
++    ? html`<p class="notice">Deposits will work. Withdrawals need ${e.payout_missing.join(", ")} (see "Withdrawals" below).</p>` : "";
++  const b2cOpen = e.b2c_shortcode || e.b2c_initiator || e.b2c_security_credential_set;
++  return html`<section class="panel" aria-labelledby="mpesa-${e.environment}">
++    <h2 id="mpesa-${e.environment}">${live ? "Live credentials" : "Sandbox credentials"} ${status}</h2>
++    <p class="panel__text">${live
++      ? "From your production app on the Daraja portal (developer.safaricom.co.ke), after Safaricom has taken your Paybill or till live."
++      : "From a sandbox app on the Daraja portal (developer.safaricom.co.ke). Daraja's test Paybill is 174379; its passkey is on the M-Pesa Express simulator page."}
++      ${e.updated_at && e.saved ? html` Last saved ${formatDateTime(e.updated_at)}.` : ""}</p>
++    ${missing}${payouts}
++    <form class="form" data-mpesa-form="${e.environment}" novalidate>
++      <div class="form__row">
++        ${field("account_type", "Account type", html`<select name="account_type">${options({ PAYBILL: "Paybill", TILL: "Buy Goods (till number)" }, e.account_type)}</select>`)}
++        ${field("shortcode", "Business shortcode", html`<input name="shortcode" inputmode="numeric" value="${e.shortcode}" placeholder="${live ? "e.g. 4012345" : "174379"}">`,
++          "The Paybill number. For a till, the store (head office) number Daraja shows.")}
++      </div>
++      <div data-till ${e.account_type === "TILL" ? "" : "hidden"}>
++        ${field("till_number", "Till number", html`<input name="till_number" inputmode="numeric" value="${e.till_number}">`, "The till customers pay into.")}
++      </div>
++      <div class="form__row">
++        ${field("consumer_key", "Consumer key", html`<input name="consumer_key" value="${e.consumer_key}" autocomplete="off">`)}
++        ${field("consumer_secret", "Consumer secret", secretInput("consumer_secret", e.consumer_secret_set, "Paste the consumer secret"))}
++      </div>
++      ${field("passkey", "Passkey (Lipa na M-Pesa Online)", secretInput("passkey", e.passkey_set, "Paste the passkey"),
++        live ? "Safaricom emails it when your shortcode goes live on M-Pesa Express." : "")}
++      ${field("callback_base_url", "Public address of this server", html`<input name="callback_base_url" value="${e.callback_base_url}" placeholder="https://trustcircle.co.ke">`,
++        "Where Safaricom sends payment results. HTTPS on live. Safaricom rejects addresses containing words like \"mpesa\" or \"safaricom\".")}
++      ${e.callback_urls ? html`<p class="small muted">Results arrive at <code>${e.callback_urls.payments}</code> and <code>${e.callback_urls.payouts}</code>, with a secret token added automatically. Nothing to register on Daraja.</p>` : ""}
++      <details ${b2cOpen ? "open" : ""}>
++        <summary>Withdrawals (B2C)</summary>
++        <div class="form">
++          <div class="form__row">
++            ${field("b2c_shortcode", "B2C shortcode", html`<input name="b2c_shortcode" inputmode="numeric" value="${e.b2c_shortcode}" placeholder="${live ? "" : "600000"}">`,
++              "The shortcode money is paid out from.")}
++            ${field("b2c_initiator", "Initiator name", html`<input name="b2c_initiator" value="${e.b2c_initiator}" autocomplete="off" placeholder="${live ? "" : "testapi"}">`,
++              "The API operator username created on the M-Pesa org portal.")}
++          </div>
++          ${field("b2c_security_credential", "Security credential", secretInput("b2c_security_credential", e.b2c_security_credential_set, "Paste the encrypted credential"),
++            `The initiator's password encrypted with Safaricom's ${live ? "production" : "sandbox"} certificate. Generate it on the Daraja portal.`)}
++        </div>
++      </details>
++      <p class="form__error" data-error></p>
++      <div><button class="btn" type="submit">Save ${live ? "live" : "sandbox"} settings</button></div>
++    </form>
++    <form class="form form--tool" data-mpesa-test="${e.environment}" novalidate>
++      <h3>Test these settings</h3>
++      <p class="small muted">Works before you switch them on. "Check keys" only asks Safaricom for an access token.
++        A test prompt asks the phone to pay KES 1${live ? ", which is real money paid into your account" : ""}.</p>
++      <div class="form__row">
++        ${field("phone", "Phone for a test prompt", html`<input name="phone" inputmode="tel" placeholder="0712 345 678">`)}
++        <div class="field"><span>&nbsp;</span><div>
++          <button class="btn btn--quiet" type="button" data-check-keys>Check keys</button>
++          <button class="btn btn--quiet" type="submit">Send KES 1 prompt</button>
++        </div></div>
++      </div>
++      <p class="small" data-status role="status"></p>
++    </form>
++  </section>`;
++}
+ 
+-  $$("[data-gateway-form]", el).forEach((form) => form.addEventListener("submit", (ev) => {
++// --- Other providers -----------------------------------------------------------------
++
++function providersTab(host, data, ctx) {
++  mount(host, html`<div class="stack">
++    <p class="notice">For M-Pesa straight from Safaricom (Daraja), use the M-Pesa tab. These providers collect deposits through their own checkout or STK push.</p>
++    ${data.gateways.map(gatewayPanel)}
++  </div>`);
++  $$("[data-gateway-form]", host).forEach((form) => form.addEventListener("submit", (ev) => {
+     ev.preventDefault();
+     const body = {
+       is_enabled: form.is_enabled.value === "true",
+@@ -41,8 +236,72 @@ export async function adminIntegrationsView(el, ctx) {
+     if (form.webhook_secret && form.webhook_secret.value.trim()) body.webhook_secret = form.webhook_secret.value.trim();
+     save(form, `admin/integrations/gateways/${form.dataset.gatewayForm}/`, body, ctx);
+   }));
++}
+ 
+-  const smsForm = $("#sms-form", el);
++function gatewayPanel(g) {
++  const missing = g.problems.length && g.is_enabled ? html`<p class="notice">Still missing: ${g.problems.join(", ")}.</p>` : "";
++  return html`<section class="panel" aria-labelledby="gw-${g.code}">
++    <h2 id="gw-${g.code}">${g.label} ${onOff(g.is_enabled)}</h2>
++    <p class="panel__text">${g.note}</p>
++    ${missing}
++    <form class="form" data-gateway-form="${g.code}" novalidate>
++      <div class="form__row">
++        ${field("is_enabled", "Members can pay with it", yesNo(g.is_enabled))}
++        ${field("environment", "Environment", html`<select name="environment">${options(ENVIRONMENTS, g.environment)}</select>`,
++          "Use Test while you check the setup. Money is only real on Live.")}
++      </div>
++      <div class="form__row">
++        ${field("public_key", g.code === "PESAPAL" ? "Consumer key" : "Publishable key (optional)",
++          html`<input name="public_key" value="${g.public_key}" autocomplete="off">`)}
++        ${field("callback_base_url", "Public address of this server", html`<input name="callback_base_url" value="${g.callback_base_url}" placeholder="https://trustcircle.co.ke">`,
++          "The address members' browsers and the provider use to reach this server. No trailing slash.")}
++      </div>
++      ${field("secret_key", g.code === "PESAPAL" ? "Consumer secret" : "Secret key", secretInput("secret_key", g.secret_set, "Paste the secret key"))}
++      ${g.code === "INTASEND" ? field("webhook_secret", "Webhook challenge", secretInput("webhook_secret", g.webhook_secret_set, "Choose a challenge text"),
++        "Enter the same text in IntaSend's webhook settings. Every callback must include it.") : ""}
++      ${g.webhook_url ? html`<p class="small">Callback address to register with ${g.label}: <code>${g.webhook_url}</code></p>` : ""}
++      <p class="form__error" data-error></p>
++      <div><button class="btn" type="submit">Save ${g.label}</button></div>
++    </form>
++  </section>`;
++}
++
++// --- SMS (TalkSasa) -------------------------------------------------------------------------
++
++function smsTab(host, data, ctx) {
++  const s = data.sms;
++  mount(host, html`<section class="panel" aria-labelledby="sms-title">
++    <h2 id="sms-title">SMS through TalkSasa ${onOff(s.is_enabled)}</h2>
++    <p class="panel__text">Used for phone verification codes and account messages. Use the API key from your TalkSasa account (Developers / API) and a sender ID TalkSasa has approved. While SMS is off, codes are only printed in the server log.</p>
++    <form id="sms-form" class="form" novalidate>
++      <div class="form__row">
++        ${field("is_enabled", "Send SMS through TalkSasa", yesNo(s.is_enabled))}
++        ${field("sender_id", "Sender ID", html`<input name="sender_id" maxlength="11" value="${s.sender_id}">`,
++          "Up to 11 letters or numbers, exactly as TalkSasa approved it.")}
++      </div>
++      ${field("base_url", "API address", html`<input name="base_url" value="${s.base_url}">`,
++        "Normally https://bulksms.talksasa.com/api/v3/ — change it only if TalkSasa gives you another.")}
++      ${field("api_key", "API key", secretInput("api_key", s.api_key_set, "Paste the API key"))}
++      <p class="form__error" data-error></p>
++      <div><button class="btn" type="submit">Save SMS settings</button></div>
++    </form>
++    <form id="sms-check-form" class="form form--tool" novalidate>
++      <h3>Check the connection</h3>
++      <p class="small muted">Confirms TalkSasa accepts the saved API key. Sends nothing.</p>
++      <div><button class="btn btn--quiet" type="submit">Check connection</button></div>
++      <p class="small" data-status role="status"></p>
++    </form>
++    <form id="sms-test-form" class="form form--tool" novalidate>
++      <h3>Send a test</h3>
++      ${field("phones", "Numbers", html`<textarea name="phones" rows="2" placeholder="+254712345678, +254700000000"></textarea>`,
++        "Up to 50 numbers, separated by commas or new lines. Works before SMS is switched on. Each message uses your TalkSasa credits.")}
++      ${field("message", "Message", html`<textarea name="message" rows="2" maxlength="480">P2P Lend test message. You can ignore this.</textarea>`)}
++      <p class="form__error" data-error></p>
++      <div><button class="btn btn--quiet" type="submit">Send test</button></div>
++    </form>
++  </section>`);
++
++  const smsForm = $("#sms-form", host);
+   smsForm.addEventListener("submit", (ev) => {
+     ev.preventDefault();
+     const body = {
+@@ -54,12 +313,22 @@ export async function adminIntegrationsView(el, ctx) {
+     save(smsForm, "admin/integrations/sms/", body, ctx);
+   });
+ 
+-  const testForm = $("#sms-test-form", el);
++  const checkForm = $("#sms-check-form", host);
++  checkForm.addEventListener("submit", (ev) => {
++    ev.preventDefault();
++    runTest(checkForm, checkForm.querySelector("button"), "Checking…", async () => {
++      const res = await api.post("admin/integrations/sms/check/", {});
++      return { message: res.balance != null ? `Connected. TalkSasa balance: ${res.balance}.` : "Connected. TalkSasa accepted the API key." };
++    });
++  });
++
++  const testForm = $("#sms-test-form", host);
+   testForm.addEventListener("submit", async (ev) => {
+     ev.preventDefault();
+     const err = testForm.querySelector("[data-error]");
+     err.textContent = "";
+     const phones = testForm.phones.value.split(/[\s,]+/).map((p) => p.trim()).filter(Boolean);
++    if (!phones.length) { testForm.phones.focus(); return; }
+     try {
+       const result = await busy(testForm.querySelector("button[type=submit]"), "Sending…", () =>
+         api.post("admin/integrations/sms/test/", { phones, message: testForm.message.value.trim() }));
+@@ -71,73 +340,120 @@ export async function adminIntegrationsView(el, ctx) {
+   });
+ }
+ 
+-async function save(form, path, body, ctx) {
+-  clearFieldErrors(form);
+-  const err = form.querySelector("[data-error]");
+-  err.textContent = "";
+-  try {
+-    await busy(form.querySelector("button[type=submit]"), "Saving…", () => api.put(path, body));
+-    toast("Saved", "ok");
+-    ctx.rerender();
+-  } catch (e) {
+-    if (!showFieldErrors(form, e)) err.textContent = e.message;
+-  }
+-}
++// --- Email (SMTP) -------------------------------------------------------------------------------
+ 
+-function gatewayPanel(g) {
+-  const missing = g.problems.length && g.is_enabled ? html`<p class="notice">Still missing: ${g.problems.join(", ")}.</p>` : "";
+-  return html`<section class="panel" aria-labelledby="gw-${g.code}">
+-    <h2 id="gw-${g.code}">${g.label} ${onOff(g.is_enabled)}</h2>
+-    <p class="panel__text">${g.note}</p>
++// Common providers. Filling one in only sets the server, port and security; the rest stays yours.
++const MAIL_PRESETS = {
++  gmail: { label: "Gmail or Google Workspace", host: "smtp.gmail.com", port: 587, security: "TLS",
++    hint: "Use the full address as the username and a Google app password (needs 2-step verification), not your normal password." },
++  microsoft: { label: "Microsoft 365 or Outlook", host: "smtp.office365.com", port: 587, security: "TLS",
++    hint: "Use the full mailbox address as the username. SMTP sending (SMTP AUTH) must be allowed for the mailbox." },
++  zoho: { label: "Zoho Mail", host: "smtp.zoho.com", port: 465, security: "SSL",
++    hint: "Use the full address as the username. With 2-factor sign-in, create an application-specific password." },
++  sendgrid: { label: "SendGrid", host: "smtp.sendgrid.net", port: 587, security: "TLS", username: "apikey",
++    hint: "The username is literally \"apikey\"; the password is a SendGrid API key. The sender address must be verified in SendGrid." },
++  mailgun: { label: "Mailgun", host: "smtp.mailgun.org", port: 587, security: "TLS",
++    hint: "Use the SMTP login and password from your Mailgun domain settings." },
++  cpanel: { label: "Your web host (cPanel mail)", host: "", port: 465, security: "SSL",
++    hint: "The server is usually mail.<your domain>, e.g. mail.trustcircle.co.ke. Use the full mailbox address and its password." },
++};
++const SECURITY = { TLS: "STARTTLS (587)", SSL: "SSL/TLS (465)", NONE: "None (not recommended)" };
++
++function emailTab(host, data, ctx) {
++  const m = data.mail;
++  const fallback = m.fallback === "console"
++    ? "While this is off, emails (including verification codes) are only printed in the server log, not delivered."
++    : `While this is off, emails go out through the server's own settings (${m.fallback}) from ${m.fallback_from}.`;
++  const missing = m.problems.length && m.host ? html`<p class="notice notice--warn">Still needed: ${m.problems.join("; ")}.</p>` : "";
++  mount(host, html`<section class="panel" aria-labelledby="mail-title">
++    <h2 id="mail-title">Email ${onOff(m.is_enabled)}</h2>
++    <p class="panel__text">The mail server that sends email verification codes and notification emails. ${fallback}</p>
+     ${missing}
+-    <form class="form" data-gateway-form="${g.code}" novalidate>
++    <form id="mail-form" class="form" novalidate>
+       <div class="form__row">
+-        ${field("is_enabled", "Members can pay with it", yesNo(g.is_enabled))}
+-        ${field("environment", "Environment", html`<select name="environment">${Object.entries(ENVIRONMENTS).map(([k, l]) =>
+-          html`<option value="${k}" ${k === g.environment ? "selected" : ""}>${l}</option>`)}</select>`,
+-        "Use Test while you check the setup. Money is only real on Live.")}
++        ${field("is_enabled", "Send email through this server", yesNo(m.is_enabled))}
++        ${field("preset", "Fill in for", html`<select name="preset"><option value="">Choose a provider…</option>
++          ${Object.entries(MAIL_PRESETS).map(([k, p]) => html`<option value="${k}">${p.label}</option>`)}</select>`,
++          "Optional. Sets the server, port and security for you.")}
+       </div>
++      <p class="small muted" data-preset-hint hidden></p>
+       <div class="form__row">
+-        ${field("public_key", g.code === "PESAPAL" ? "Consumer key" : "Publishable key (optional)",
+-          html`<input name="public_key" value="${g.public_key}" autocomplete="off">`)}
+-        ${field("callback_base_url", "Public address of this server", html`<input name="callback_base_url" value="${g.callback_base_url}" placeholder="https://p2p.example.co.ke">`,
+-          "The address members' browsers and the provider use to reach this server. No trailing slash.")}
++        ${field("host", "SMTP server", html`<input name="host" value="${m.host}" placeholder="smtp.example.com" autocomplete="off">`)}
++        <div class="form__row">
++          ${field("port", "Port", html`<input name="port" inputmode="numeric" value="${m.port}">`)}
++          ${field("security", "Security", html`<select name="security">${options(SECURITY, m.security)}</select>`)}
++        </div>
+       </div>
+-      ${field("secret_key", g.code === "PESAPAL" ? "Consumer secret" : "Secret key",
+-        html`<input name="secret_key" type="password" autocomplete="new-password" placeholder="${g.secret_set ? "Saved. Leave blank to keep it." : "Paste the secret key"}">`)}
+-      ${g.code === "INTASEND" ? field("webhook_secret", "Webhook challenge",
+-        html`<input name="webhook_secret" type="password" autocomplete="new-password" placeholder="${g.webhook_secret_set ? "Saved. Leave blank to keep it." : "Choose a challenge text"}">`,
+-        "Enter the same text in IntaSend's webhook settings. Every callback must include it.") : ""}
+-      ${g.webhook_url ? html`<p class="small">Callback address to register with ${g.label}: <code>${g.webhook_url}</code></p>` : ""}
+-      <p class="form__error" data-error></p>
+-      <button class="btn" type="submit">Save ${g.label}</button>
+-    </form>
+-  </section>`;
+-}
+-
+-function smsPanel(s) {
+-  return html`<section class="panel" aria-labelledby="sms-title">
+-    <h2 id="sms-title">SMS through TalkSasa ${onOff(s.is_enabled)}</h2>
+-    <p class="panel__text">Used for verification codes and account messages. Use the API key from your TalkSasa account and a sender ID TalkSasa has approved.</p>
+-    <form id="sms-form" class="form" novalidate>
+       <div class="form__row">
+-        ${field("is_enabled", "Send SMS through TalkSasa", yesNo(s.is_enabled))}
+-        ${field("sender_id", "Sender ID", html`<input name="sender_id" maxlength="11" value="${s.sender_id}">`,
+-          "Up to 11 letters or numbers.")}
++        ${field("username", "Username", html`<input name="username" value="${m.username}" autocomplete="off">`,
++          "Usually the full email address. Leave empty if the server doesn't ask for a login.")}
++        ${field("password", "Password", secretInput("password", m.password_set, "The mailbox or app password"))}
+       </div>
+-      ${field("base_url", "API address", html`<input name="base_url" value="${s.base_url}">`,
+-        "Use the address in your TalkSasa API documentation.")}
+-      ${field("api_key", "API key", html`<input name="api_key" type="password" autocomplete="new-password" placeholder="${s.api_key_set ? "Saved. Leave blank to keep it." : "Paste the API key"}">`)}
++      ${m.password_set ? html`<label class="check"><input type="checkbox" name="clear_password"> <span>Remove the saved password</span></label>` : ""}
++      <div class="form__row">
++        ${field("from_email", "Send from (address)", html`<input name="from_email" type="email" value="${m.from_email}" placeholder="no-reply@trustcircle.co.ke">`,
++          "Most servers only accept an address the login is allowed to send as.")}
++        ${field("from_name", "Send from (name)", html`<input name="from_name" maxlength="100" value="${m.from_name}" placeholder="TrustCircle">`)}
++      </div>
++      ${field("reply_to", "Replies go to (optional)", html`<input name="reply_to" type="email" value="${m.reply_to}" placeholder="support@trustcircle.co.ke">`)}
++      <label class="check"><input type="checkbox" name="notification_emails" ${m.notification_emails ? "checked" : ""}>
++        <span>Also email copies of important notifications (deposits, withdrawals, loan updates, defaults)</span></label>
+       <p class="form__error" data-error></p>
+-      <button class="btn" type="submit">Save SMS settings</button>
++      <div><button class="btn" type="submit">Save email settings</button></div>
+     </form>
+-    <h3>Send a test</h3>
+-    <form id="sms-test-form" class="form" novalidate>
+-      ${field("phones", "Numbers", html`<textarea name="phones" rows="2" placeholder="+254712345678, +254700000000"></textarea>`,
+-        "Up to 50 numbers, separated by commas or new lines. Each message uses your TalkSasa credits.")}
+-      ${field("message", "Message", html`<textarea name="message" rows="2" maxlength="480">P2P Lend test message. You can ignore this.</textarea>`)}
+-      <p class="form__error" data-error></p>
+-      <button class="btn btn--quiet" type="submit">Send test</button>
++    <form id="mail-test-form" class="form form--tool" novalidate>
++      <h3>Send a test email</h3>
++      <p class="small muted">Uses the saved settings, so save first. Works before email is switched on.</p>
++      <div class="form__row">
++        ${field("to", "Send to", html`<input name="to" type="email" placeholder="you@example.com">`)}
++        <div class="field"><span>&nbsp;</span><div><button class="btn btn--quiet" type="submit">Send test email</button></div></div>
++      </div>
++      <p class="small" data-status role="status"></p>
+     </form>
+-  </section>`;
++  </section>`);
++
++  const form = $("#mail-form", host);
++  const hint = form.querySelector("[data-preset-hint]");
++  form.preset.addEventListener("change", () => {
++    const p = MAIL_PRESETS[form.preset.value];
++    hint.textContent = p ? p.hint : "";
++    hint.hidden = !p;
++    if (!p) return;
++    form.host.value = p.host;
++    form.port.value = p.port;
++    form.security.value = p.security;
++    if (p.username) form.username.value = p.username;
++    (p.host ? form.username : form.host).focus();
++  });
++  // Keep the usual port in step when only the security setting changes.
++  form.security.addEventListener("change", () => {
++    if (form.security.value === "SSL" && form.port.value === "587") form.port.value = "465";
++    if (form.security.value === "TLS" && form.port.value === "465") form.port.value = "587";
++  });
++  form.addEventListener("submit", (ev) => {
++    ev.preventDefault();
++    const body = {
++      is_enabled: form.is_enabled.value === "true",
++      host: form.host.value.trim(),
++      port: Number(form.port.value.trim()) || form.port.value.trim(),
++      security: form.security.value,
++      username: form.username.value.trim(),
++      from_email: form.from_email.value.trim(),
++      from_name: form.from_name.value.trim(),
++      reply_to: form.reply_to.value.trim(),
++      notification_emails: form.notification_emails.checked,
++    };
++    if (form.password.value) body.password = form.password.value;
++    if (form.clear_password?.checked) body.clear_password = true;
++    save(form, "admin/integrations/mail/", body, ctx, "Email settings saved");
++  });
++
++  const testForm = $("#mail-test-form", host);
++  testForm.addEventListener("submit", (ev) => {
++    ev.preventDefault();
++    const to = testForm.to.value.trim();
++    if (!to) { testForm.to.focus(); return; }
++    runTest(testForm, testForm.querySelector("button[type=submit]"), "Sending…",
++      () => api.post("admin/integrations/mail/test/", { to }));
++  });
+ }
+diff --git a/config/settings/base.py b/config/settings/base.py
+index c328773..de66bd8 100644
+--- a/config/settings/base.py
++++ b/config/settings/base.py
+@@ -336,10 +336,13 @@ OTP_TTL_MINUTES = 10
+ OTP_MAX_ATTEMPTS = 5
+ OTP_RESEND_SECONDS = 60
+ OTP_MAX_PER_HOUR = 5
+-# SMS delivery: "console" prints the message in the server log (development).
+-# A real gateway (e.g. Africa's Talking) plugs in at apps.authentication.sms.
++# SMS delivery: a TalkSasa account switched on in the admin screen (Payments, SMS & email)
++# is used first. Without one, "console" prints the message in the server log (development).
+ SMS_BACKEND = env("SMS_BACKEND", default="console")
++# Email: a mail server switched on in the admin screen is used first. Without one,
++# Django's EMAIL_* settings apply (console in development, SMTP in production).
+ DEFAULT_FROM_EMAIL = env("DEFAULT_FROM_EMAIL", default="P2P Lend <no-reply@p2plend.local>")
++SMTP_EMAIL_BACKEND = "django.core.mail.backends.smtp.EmailBackend"
+ 
+ # ---------------------------------------------------------------------------
+ # Payments
+@@ -348,6 +351,9 @@ DEFAULT_FROM_EMAIL = env("DEFAULT_FROM_EMAIL", default="P2P Lend <no-reply@p2ple
+ # money: each payment waits until you press "Confirm" (as if you had entered
+ # your M-Pesa PIN). Never enable it on a server handling real money.
+ SANDBOX_PAYMENTS_ENABLED = env.bool("SANDBOX_PAYMENTS_ENABLED", default=False)
++# M-Pesa (Daraja) is normally set up in the admin screen (Payments, SMS & email > M-Pesa),
++# where sandbox and live credentials are kept side by side. These MPESA_* values are only
++# used while M-Pesa is not switched on there.
+ MPESA = {
+     "ENVIRONMENT": env("MPESA_ENVIRONMENT", default="sandbox"),  # sandbox | production
+     "CONSUMER_KEY": env("MPESA_CONSUMER_KEY", default=""),
+diff --git a/config/settings/test.py b/config/settings/test.py
+index 54607f4..07ee3ec 100644
+--- a/config/settings/test.py
++++ b/config/settings/test.py
+@@ -34,6 +34,8 @@ CELERY_BROKER_URL = "memory://"
+ CELERY_RESULT_BACKEND = "cache+memory://"
+ 
+ EMAIL_BACKEND = "django.core.mail.backends.locmem.EmailBackend"
++# Mail servers saved in the admin screen are captured too, never contacted.
++SMTP_EMAIL_BACKEND = "django.core.mail.backends.locmem.EmailBackend"
+ 
+ # Verification codes are captured instead of sent; uploads go to a temp folder.
+ SMS_BACKEND = "locmem"
+diff --git a/tests/test_integrations_settings.py b/tests/test_integrations_settings.py
+new file mode 100644
+index 0000000..cf3cecf
+--- /dev/null
++++ b/tests/test_integrations_settings.py
+@@ -0,0 +1,273 @@
++"""M-Pesa (sandbox and live), TalkSasa and mail server settings saved from the admin screen.
++
++Run with:  pytest tests/test_integrations_settings.py
++"""
++import json
++import smtplib
++from unittest import mock
++
++from cryptography.fernet import Fernet
++from django.core import mail
++from django.test import TestCase, override_settings
++from rest_framework.test import APIClient
++
++from apps.accounts.models import AdminLevel
++from apps.authentication.models import OneTimeCode
++from apps.payments.providers import MpesaProvider, available_providers
++from apps.platform_config import services
++from apps.platform_config.models import MpesaConfig, SmsGateway
++from apps.platform_config.talksasa import SmsError, send_one
++
++from .helpers import login, make_admin, ready_borrower
++
++TEST_KEY = Fernet.generate_key().decode()
++NO_ENV_MPESA = {"ENVIRONMENT": "sandbox", "CONSUMER_KEY": "", "CONSUMER_SECRET": "", "SHORTCODE": "", "PASSKEY": "",
++                "CALLBACK_BASE_URL": "", "CALLBACK_TOKEN": ""}
++SANDBOX = {"consumer_key": "ck_sandbox", "consumer_secret": "cs_sandbox", "shortcode": "174379",
++           "passkey": "pk_sandbox", "callback_base_url": "https://trustcircle.co.ke"}
++LIVE = {"consumer_key": "ck_live", "consumer_secret": "cs_live", "shortcode": "4012345", "passkey": "pk_live",
++        "callback_base_url": "https://trustcircle.co.ke", "b2c_shortcode": "3012345", "b2c_initiator": "api_op",
++        "b2c_security_credential": "encrypted-credential"}
++MAIL = {"host": "smtp.example.com", "port": 587, "security": "TLS", "username": "no-reply@trustcircle.co.ke",
++        "password": "app-password", "from_email": "no-reply@trustcircle.co.ke", "from_name": "TrustCircle"}
++
++
++class FakeResponse:
++    def __init__(self, body):
++        self.body = json.dumps(body).encode()
++
++    def read(self):
++        return self.body
++
++    def __enter__(self):
++        return self
++
++    def __exit__(self, *args):
++        return False
++
++
++@override_settings(FIELD_ENCRYPTION_KEY=TEST_KEY, MPESA=NO_ENV_MPESA)
++class MpesaSettingsTests(TestCase):
++    def setUp(self):
++        self.admin = make_admin("super.config@example.com", AdminLevel.SUPER)
++        self.client = login(APIClient(), self.admin)
++
++    def put(self, path, body):
++        return self.client.put(f"/api/v1/admin/integrations/{path}", body, format="json")
++
++    def test_only_super_admins_can_open_the_screen(self):
++        ops = make_admin("ops.config@example.com", AdminLevel.OPERATIONS)
++        self.assertEqual(login(APIClient(), ops).get("/api/v1/admin/integrations/").status_code, 403)
++        data = self.client.get("/api/v1/admin/integrations/").json()
++        self.assertEqual(data["mpesa"]["mode"], "OFF")
++        self.assertEqual([e["environment"] for e in data["mpesa"]["environments"]], ["SANDBOX", "LIVE"])
++        self.assertIn("mail", data)
++
++    def test_secrets_are_stored_encrypted_and_never_returned(self):
++        res = self.put("mpesa/sandbox/", SANDBOX)
++        self.assertEqual(res.status_code, 200, res.content)
++        row = MpesaConfig.objects.get(environment="SANDBOX")
++        self.assertNotIn("cs_sandbox", row.consumer_secret)
++        self.assertEqual(row.secret(), "cs_sandbox")
++        self.assertTrue(row.token())  # callback token generated
++        body = self.client.get("/api/v1/admin/integrations/").content.decode()
++        for secret in ("cs_sandbox", "pk_sandbox", row.token()):
++            self.assertNotIn(secret, body)
++
++    def test_blank_secret_keeps_the_saved_one(self):
++        self.put("mpesa/sandbox/", SANDBOX)
++        self.put("mpesa/sandbox/", {"shortcode": "174379", "consumer_secret": "", "passkey": ""})
++        row = MpesaConfig.objects.get(environment="SANDBOX")
++        self.assertEqual((row.secret(), row.pass_key()), ("cs_sandbox", "pk_sandbox"))
++
++    def test_incomplete_settings_cannot_be_switched_on(self):
++        self.put("mpesa/sandbox/", {"consumer_key": "ck_only"})
++        res = self.put("mpesa/", {"mode": "SANDBOX"})
++        self.assertEqual(res.status_code, 422)
++        self.assertEqual(res.json()["error"]["code"], "incomplete_settings")
++        self.assertIsNone(services.mpesa_settings())
++
++    def test_callback_addresses_safaricom_rejects_are_flagged(self):
++        self.put("mpesa/live/", {**LIVE, "callback_base_url": "http://mpesa.trustcircle.co.ke"})
++        problems = services.mpesa_problems(MpesaConfig.objects.get(environment="LIVE"))
++        self.assertTrue(any("HTTPS" in p for p in problems))
++        self.assertTrue(any("mpesa" in p for p in problems))
++
++    def test_switching_between_sandbox_and_live(self):
++        self.put("mpesa/sandbox/", SANDBOX)
++        self.put("mpesa/live/", LIVE)
++        self.assertEqual(self.put("mpesa/", {"mode": "SANDBOX"}).status_code, 200)
++        cfg = services.mpesa_settings()
++        self.assertEqual((cfg["ENVIRONMENT"], cfg["SHORTCODE"]), ("sandbox", "174379"))
++        self.assertIn({"code": "MPESA", "label": "M-Pesa (test)", "payout": True}, available_providers())
++
++        self.assertEqual(self.put("mpesa/", {"mode": "LIVE"}).status_code, 200)
++        self.assertEqual(MpesaConfig.objects.filter(is_active=True).count(), 1)
++        provider = MpesaProvider()
++        self.assertEqual(provider.base, "https://api.safaricom.co.ke")
++        self.assertEqual(provider.cfg["B2C_INITIATOR"], "api_op")
++
++        self.assertEqual(self.put("mpesa/", {"mode": "OFF"}).status_code, 200)
++        self.assertNotIn("MPESA", [p["code"] for p in available_providers()])
++
++    def test_active_settings_must_stay_complete(self):
++        self.put("mpesa/sandbox/", SANDBOX)
++        self.put("mpesa/", {"mode": "SANDBOX"})
++        res = self.put("mpesa/sandbox/", {"shortcode": ""})
++        self.assertEqual(res.status_code, 422)
++
++    @override_settings(MPESA={**NO_ENV_MPESA, "CONSUMER_KEY": "k", "CONSUMER_SECRET": "s", "SHORTCODE": "600000",
++                              "PASSKEY": "p", "CALLBACK_BASE_URL": "https://x.example", "CALLBACK_TOKEN": "envtoken"})
++    def test_env_settings_still_work_while_switched_off_here(self):
++        cfg = services.mpesa_settings()
++        self.assertEqual((cfg["SOURCE"], cfg["SHORTCODE"]), ("env", "600000"))
++        self.assertEqual(self.client.get("/api/v1/admin/integrations/").json()["mpesa"]["env_fallback"]["shortcode"],
++                         "600000")
++
++    def test_stk_push_uses_a_callback_address_daraja_accepts(self):
++        self.put("mpesa/sandbox/", {**SANDBOX, "account_type": "TILL", "shortcode": "174379", "till_number": "600111"})
++        self.put("mpesa/", {"mode": "SANDBOX"})
++        sent = []
++
++        def fake_urlopen(req, timeout=None):
++            sent.append(req)
++            if "oauth" in req.full_url:
++                return FakeResponse({"access_token": "tok"})
++            return FakeResponse({"ResponseCode": "0", "CheckoutRequestID": "ws_CO_123"})
++
++        with mock.patch("apps.payments.providers.urllib.request.urlopen", fake_urlopen):
++            ref = MpesaProvider().stk_push(phone="+254712345678", amount=10, account_reference="P2PTEST")
++        self.assertEqual(ref, "ws_CO_123")
++        self.assertTrue(sent[0].full_url.startswith("https://sandbox.safaricom.co.ke/oauth/"))
++        payload = json.loads(sent[1].data)
++        self.assertEqual(payload["TransactionType"], "CustomerBuyGoodsOnline")
++        self.assertEqual((payload["BusinessShortCode"], payload["PartyB"]), ("174379", "600111"))
++        self.assertTrue(payload["CallBackURL"].startswith("https://trustcircle.co.ke/api/v1/payments/callbacks/stk/?token="))
++        self.assertNotIn("mpesa", payload["CallBackURL"].lower())
++
++    def test_callbacks_need_a_saved_token_from_either_environment(self):
++        self.put("mpesa/sandbox/", SANDBOX)
++        self.put("mpesa/live/", LIVE)
++        self.put("mpesa/", {"mode": "LIVE"})
++        sandbox_token = MpesaConfig.objects.get(environment="SANDBOX").token()
++        body = {"Body": {"stkCallback": {"CheckoutRequestID": "unknown", "ResultCode": 1032, "ResultDesc": "Cancelled"}}}
++        anon = APIClient()
++        bad = anon.post("/api/v1/payments/callbacks/stk/?token=wrong", body, format="json")
++        self.assertEqual(bad.status_code, 403)
++        # A sandbox payment still in flight after switching to live is accepted.
++        good = anon.post(f"/api/v1/payments/callbacks/stk/?token={sandbox_token}", body, format="json")
++        self.assertEqual(good.status_code, 200)
++        old_path = anon.post(f"/api/v1/payments/mpesa/callback/?token={sandbox_token}", body, format="json")
++        self.assertEqual(old_path.status_code, 200)
++
++    def test_check_keys_reports_a_refused_secret(self):
++        self.put("mpesa/sandbox/", SANDBOX)
++        import urllib.error
++
++        def refuse(req, timeout=None):
++            raise urllib.error.HTTPError(req.full_url, 400, "Bad Request", {}, None)
++
++        with mock.patch("apps.payments.providers.urllib.request.urlopen", refuse):
++            res = self.client.post("/api/v1/admin/integrations/mpesa/sandbox/test/", {}, format="json")
++        self.assertEqual(res.status_code, 422)
++        self.assertIn("consumer key or secret", res.json()["error"]["message"])
++
++
++@override_settings(FIELD_ENCRYPTION_KEY=TEST_KEY)
++class MailSettingsTests(TestCase):
++    def setUp(self):
++        self.admin = make_admin("super.mail@example.com", AdminLevel.SUPER)
++        self.client = login(APIClient(), self.admin)
++
++    def put(self, body):
++        return self.client.put("/api/v1/admin/integrations/mail/", body, format="json")
++
++    def test_cannot_switch_on_without_a_server(self):
++        res = self.put({"is_enabled": True})
++        self.assertEqual(res.status_code, 422)
++
++    def test_password_is_encrypted_and_write_only(self):
++        self.assertEqual(self.put({**MAIL, "is_enabled": True}).status_code, 200)
++        m = services.mail_settings()
++        self.assertNotIn("app-password", m.password)
++        self.assertEqual(m.secret(), "app-password")
++        self.assertNotIn("app-password", self.client.get("/api/v1/admin/integrations/").content.decode())
++
++    def test_test_email_goes_through_the_saved_server(self):
++        self.put(MAIL)  # saved but not switched on yet
++        res = self.client.post("/api/v1/admin/integrations/mail/test/", {"to": "me@example.com"}, format="json")
++        self.assertEqual(res.status_code, 200, res.content)
++        self.assertEqual(mail.outbox[-1].from_email, "TrustCircle <no-reply@trustcircle.co.ke>")
++        self.assertEqual(mail.outbox[-1].to, ["me@example.com"])
++
++    def test_verification_codes_use_the_saved_server(self):
++        self.put({**MAIL, "is_enabled": True, "reply_to": "support@trustcircle.co.ke"})
++        user = ready_borrower(email="verify.me@example.com")
++        user.is_email_verified = False
++        user.save()
++        res = login(APIClient(), user).post("/api/v1/auth/otp/request/", {"channel": "EMAIL"}, format="json")
++        self.assertEqual(res.status_code, 200, res.content)
++        sent = mail.outbox[-1]
++        self.assertEqual(sent.from_email, "TrustCircle <no-reply@trustcircle.co.ke>")
++        self.assertEqual(sent.reply_to, ["support@trustcircle.co.ke"])
++        self.assertRegex(sent.body, r"\b\d{6}\b")
++        self.assertEqual(sent.alternatives[0][1], "text/html")
++
++    def test_a_failed_send_is_reported_and_the_code_is_not_kept(self):
++        self.put({**MAIL, "is_enabled": True})
++        user = ready_borrower(email="verify.fail@example.com")
++        user.is_email_verified = False
++        user.save()
++        with mock.patch("apps.platform_config.mailer.EmailMultiAlternatives.send",
++                        side_effect=smtplib.SMTPAuthenticationError(535, b"bad credentials")):
++            res = login(APIClient(), user).post("/api/v1/auth/otp/request/", {"channel": "EMAIL"}, format="json")
++        self.assertEqual(res.status_code, 422)
++        self.assertEqual(res.json()["error"]["code"], "delivery_failed")
++        self.assertFalse(OneTimeCode.objects.filter(user=user).exists())
++
++    def test_notification_copies_follow_the_saved_switch(self):
++        from apps.notifications.services import notify
++
++        self.put({**MAIL, "is_enabled": True, "notification_emails": False})
++        user = ready_borrower(email="notify.me@example.com")
++        before = len(mail.outbox)
++        with self.captureOnCommitCallbacks(execute=True):
++            notify(user, "deposit_confirmed", "Deposit received", "KES 100 is in your wallet.")
++        self.assertEqual(len(mail.outbox), before)
++
++        self.put({"notification_emails": True})
++        with self.captureOnCommitCallbacks(execute=True):
++            notify(user, "deposit_confirmed", "Deposit received", "KES 200 is in your wallet.")
++        self.assertEqual(mail.outbox[-1].from_email, "TrustCircle <no-reply@trustcircle.co.ke>")
++
++
++@override_settings(FIELD_ENCRYPTION_KEY=TEST_KEY)
++class TalkSasaTests(TestCase):
++    def setUp(self):
++        services.save_sms({"api_key": "ts_key", "sender_id": "TRUSTCIRCLE"}, actor=None)
++        self.cfg = SmsGateway.objects.get(pk=1)
++
++    def test_an_error_in_the_reply_body_is_a_failure(self):
++        reply = FakeResponse({"status": "error", "message": "Sender ID not approved"})
++        with mock.patch("apps.platform_config.talksasa.urllib.request.urlopen", return_value=reply):
++            with self.assertRaisesMessage(SmsError, "Sender ID not approved"):
++                send_one(self.cfg, "+254712345678", "hello")
++
++    def test_check_connection_reports_the_balance(self):
++        admin = make_admin("super.sms@example.com", AdminLevel.SUPER)
++        reply = FakeResponse({"status": "success", "data": {"remaining_balance": "KES 1,250"}})
++        with mock.patch("apps.platform_config.talksasa.urllib.request.urlopen", return_value=reply):
++            res = login(APIClient(), admin).post("/api/v1/admin/integrations/sms/check/", {}, format="json")
++        self.assertEqual(res.status_code, 200, res.content)
++        self.assertEqual(res.json()["balance"], "KES 1,250")
++
++
++@override_settings(FIELD_ENCRYPTION_KEY=TEST_KEY)
++class DepositProviderChoiceTests(TestCase):
++    def test_wallet_accepts_every_listed_provider_code(self):
++        user = ready_borrower(email="deposit.choice@example.com")
++        res = login(APIClient(), user).post("/api/v1/wallet/deposit/", {
++            "amount": "500", "provider": "PAYSTACK", "idempotency_key": "dep-choice-1"}, format="json")
++        # Not a validation error any more: the request reaches the provider check.
++        self.assertEqual(res.status_code, 422, res.content)
++        self.assertEqual(res.json()["error"]["code"], "provider_unavailable")
