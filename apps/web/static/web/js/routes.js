@@ -56,7 +56,7 @@ export const ROUTES = [
   { path: "/statements", title: "Statements", section: "Money", icon: "statement", perm: "statements.view_own", render: statementsView },
 
   // Administration
-  { path: "/admin/integrations", title: "Payments & SMS", section: "Administration", icon: "wallet", perm: "admin.config.manage", render: adminIntegrationsView },
+  { path: "/admin/integrations", title: "Payments, SMS & email", section: "Administration", icon: "wallet", perm: "admin.config.manage", render: adminIntegrationsView },
   { path: "/admin/terms", title: "Terms & conditions", section: "Administration", icon: "statement", perm: "admin.config.manage", render: adminTermsView },
   { path: "/admin/users", title: "Users", section: "Administration", icon: "users", perm: "admin.users.view", render: usersView },
   { path: "/admin/kyc", title: "KYC review", section: "Administration", icon: "review", perm: "admin.kyc.view", render: adminKycListView },

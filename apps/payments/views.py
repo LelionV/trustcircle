@@ -6,6 +6,7 @@ payment status, statement CSV, sandbox confirmation.
 Providers: M-Pesa callbacks (STK push result, B2C result/timeout).
 Staff: withdrawal approvals, wallet holds, payment list.
 """
+import hmac
 import logging
 
 from django.conf import settings
@@ -24,7 +25,7 @@ from rest_framework.response import Response
 from rest_framework.permissions import AllowAny
 
 from . import services
-from .models import Direction, IntentStatus, PaymentIntent, Purpose
+from .models import Direction, IntentStatus, PaymentIntent, Provider, Purpose
 from .providers import MpesaProvider, ProviderError, ProviderNotConfigured, available_providers
 
 log = logging.getLogger(__name__)
@@ -190,7 +191,7 @@ class DepositView(APIView):
 
     class Input(IdempotentInput):
         amount = AmountField()
-        provider = serializers.ChoiceField(choices=["SANDBOX", "MPESA", "BANK"])
+        provider = serializers.ChoiceField(choices=Provider.values)
         phone_number = serializers.CharField(max_length=20, required=False, allow_blank=True, default="")
         loan_id = serializers.UUIDField(required=False, allow_null=True,
                                         help_text="Set to repay a loan straight from this deposit.")
@@ -223,7 +224,7 @@ class WithdrawView(APIView):
 
     class Input(IdempotentInput):
         amount = AmountField()
-        provider = serializers.ChoiceField(choices=["SANDBOX", "MPESA", "BANK"])
+        provider = serializers.ChoiceField(choices=Provider.values)
 
     @extend_schema(tags=["wallet"], request=Input)
     def post(self, request):
@@ -279,15 +280,29 @@ class SandboxConfirmView(APIView):
 # --- M-Pesa callbacks ---------------------------------------------------------------------
 
 class _MpesaCallback(APIView):
-    """Daraja posts here. Guarded by a secret token in the URL (MPESA_CALLBACK_TOKEN)."""
+    """
+    Daraja posts here. Guarded by a secret token in the URL: the one generated
+    for the sandbox or live settings in the admin screen, or MPESA_CALLBACK_TOKEN.
+    """
 
     permission_classes = [AllowAny]
     authentication_classes: list = []
     throttle_classes: list = []
 
     def _check(self, request):
-        expected = settings.MPESA.get("CALLBACK_TOKEN", "")
-        return bool(expected) and request.query_params.get("token") == expected
+        from django.core.exceptions import ImproperlyConfigured
+
+        from apps.platform_config.services import mpesa_callback_tokens
+
+        given = request.query_params.get("token") or ""
+        if not given:
+            return False
+        try:
+            expected = mpesa_callback_tokens()
+        except ImproperlyConfigured:
+            log.error("M-Pesa callback tokens can't be decrypted; check FIELD_ENCRYPTION_KEY")
+            return False
+        return any(hmac.compare_digest(given.encode(), token.encode()) for token in expected)
 
     def _ack(self):
         return ok({"ResultCode": 0, "ResultDesc": "Accepted"})

@@ -1,0 +1,154 @@
+From 09e267df1f2d35d510096f5be713abcaa4709f9e Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 5 Dec 2026 10:37:55 +0300
+Subject: [PATCH] Run migrations and first-admin setup automatically on start
+
+Hosts like Talksasa only run `pip install` + `manage.py runserver` and give no
+terminal inside the app. With production settings, runserver now starts
+`manage.py startup_tasks` in a background process: it applies migrations,
+creates the cache table, and creates an administrator from
+DJANGO_SUPERUSER_EMAIL / DJANGO_SUPERUSER_PASSWORD if that user doesn't exist.
+RUN_STARTUP_TASKS=False turns it off.
+
+Production without Redis now falls back to the database cache instead of
+refusing to start.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_011Auxprgft9PwUFN94WXxGZ
+---
+ .env.example                                  |  1 +
+ .../management/commands/startup_tasks.py      | 47 +++++++++++++++++++
+ config/settings/prod.py                       | 13 +++--
+ manage.py                                     | 23 +++++++++
+ 4 files changed, 80 insertions(+), 4 deletions(-)
+ create mode 100644 apps/common/management/commands/startup_tasks.py
+
+diff --git a/.env.example b/.env.example
+index 782a32c..e684e2d 100644
+--- a/.env.example
++++ b/.env.example
+@@ -19,6 +19,7 @@ DB_PORT=3306
+ # Tests create and drop their own database, test_p2plend. For a quick run without MySQL: TEST_DB_ENGINE=sqlite
+ 
+ # Development: keep the cache in memory and run background tasks inline.
++# (Production without Redis uses a database cache automatically.)
+ USE_REDIS_CACHE=False
+ CELERY_TASK_ALWAYS_EAGER=True
+ USE_REDIS_CHANNEL_LAYER=False
+diff --git a/apps/common/management/commands/startup_tasks.py b/apps/common/management/commands/startup_tasks.py
+new file mode 100644
+index 0000000..c3a43f6
+--- /dev/null
++++ b/apps/common/management/commands/startup_tasks.py
+@@ -0,0 +1,47 @@
++"""
++python manage.py startup_tasks
++
++Brings the database up to date when the app starts, for hosts that give no
++release step or terminal inside the app (e.g. Talksasa):
++
++  1. applies migrations,
++  2. creates the cache table (only does something when the database cache is used),
++  3. creates an administrator if DJANGO_SUPERUSER_EMAIL and DJANGO_SUPERUSER_PASSWORD
++     are set and no user has that email yet.
++
++Every step does nothing when there is nothing to do, so it is safe on every start.
++manage.py starts it in the background when production runs `runserver`
++(set RUN_STARTUP_TASKS=False to turn that off). Run one app instance while
++migrations are pending: two instances migrating at once can clash.
++"""
++import os
++
++from django.contrib.auth import get_user_model
++from django.core.management import call_command
++from django.core.management.base import BaseCommand
++
++
++class Command(BaseCommand):
++    help = "Apply migrations, create the cache table and the first administrator (safe to repeat)."
++
++    def handle(self, *args, **options):
++        self.stdout.write("[startup] Applying migrations...")
++        call_command("migrate", interactive=False)
++
++        self.stdout.write("[startup] Checking the cache table...")
++        call_command("createcachetable")
++
++        email = os.environ.get("DJANGO_SUPERUSER_EMAIL", "").strip()
++        password = os.environ.get("DJANGO_SUPERUSER_PASSWORD", "")
++        if email and password:
++            User = get_user_model()
++            if User.objects.filter(email__iexact=email).exists():
++                self.stdout.write(f"[startup] Administrator {email} already exists; nothing to do.")
++            else:
++                User.objects.create_superuser(email=email, password=password)
++                self.stdout.write(self.style.SUCCESS(
++                    f"[startup] Created administrator {email}. "
++                    "Remove DJANGO_SUPERUSER_PASSWORD from the environment now."
++                ))
++
++        self.stdout.write(self.style.SUCCESS("[startup] Done."))
+diff --git a/config/settings/prod.py b/config/settings/prod.py
+index a7f8669..28d586a 100644
+--- a/config/settings/prod.py
++++ b/config/settings/prod.py
+@@ -6,11 +6,16 @@ DEBUG = False
+ 
+ if not ALLOWED_HOSTS:  # noqa: F405
+     raise RuntimeError("DJANGO_ALLOWED_HOSTS must be set in production.")
++# Rate limits need a cache shared by every app process. Without Redis, use the
++# database (its table is created by `manage.py startup_tasks` / `createcachetable`).
+ if "LocMemCache" in CACHES["default"]["BACKEND"]:  # noqa: F405
+-    raise RuntimeError(
+-        "Production needs a shared cache for rate limits: set USE_REDIS_CACHE=True (with REDIS_URL), "
+-        "or USE_DATABASE_CACHE=True if you have no Redis (then run `python manage.py createcachetable`)."
+-    )
++    CACHES = {  # noqa: F405
++        "default": {
++            "BACKEND": "django.core.cache.backends.db.DatabaseCache",
++            "LOCATION": "django_cache",
++            "TIMEOUT": 300,
++        }
++    }
+ if CELERY_TASK_ALWAYS_EAGER:  # noqa: F405
+     raise RuntimeError("CELERY_TASK_ALWAYS_EAGER must be False in production.")
+ 
+diff --git a/manage.py b/manage.py
+index 932b412..8ed833f 100644
+--- a/manage.py
++++ b/manage.py
+@@ -4,8 +4,31 @@ import os
+ import sys
+ 
+ 
++def _start_background_setup() -> None:
++    """
++    Some hosts (e.g. Talksasa) only run `pip install` and `manage.py runserver`, with no
++    step for migrations. With production settings, `runserver` therefore starts
++    `manage.py startup_tasks` in a separate process, so the server begins listening at
++    once while the database is brought up to date. RUN_STARTUP_TASKS=False turns it off.
++    """
++    if len(sys.argv) < 2 or sys.argv[1] != "runserver":
++        return
++    if os.environ.get("RUN_MAIN"):  # the autoreloader's child: the parent already started it
++        return
++    if os.environ.get("DJANGO_SETTINGS_MODULE") != "config.settings.prod":
++        return
++    if os.environ.get("RUN_STARTUP_TASKS", "true").strip().lower() in ("0", "false", "no", "off"):
++        return
++    import subprocess
++    import threading
++
++    proc = subprocess.Popen([sys.executable, os.path.abspath(__file__), "startup_tasks"])
++    threading.Thread(target=proc.wait, daemon=True).start()  # reap it when it finishes
++
++
+ def main() -> None:
+     os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings.dev")
++    _start_background_setup()
+     try:
+         from django.core.management import execute_from_command_line
+     except ImportError as exc:
+-- 
+2.43.0
+

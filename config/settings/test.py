@@ -34,6 +34,8 @@ CELERY_BROKER_URL = "memory://"
 CELERY_RESULT_BACKEND = "cache+memory://"
 
 EMAIL_BACKEND = "django.core.mail.backends.locmem.EmailBackend"
+# Mail servers saved in the admin screen are captured too, never contacted.
+SMTP_EMAIL_BACKEND = "django.core.mail.backends.locmem.EmailBackend"
 
 # Verification codes are captured instead of sent; uploads go to a temp folder.
 SMS_BACKEND = "locmem"

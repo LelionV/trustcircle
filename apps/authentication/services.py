@@ -1,11 +1,12 @@
 """Registration and email/phone verification."""
+import logging
 import secrets
 from datetime import timedelta
 
 from django.conf import settings
 from django.contrib.auth.hashers import check_password, make_password
-from django.core.mail import send_mail
 from django.db import transaction
+from django.utils.html import escape
 from django.utils import timezone
 
 from apps.accounts.models import User
@@ -14,7 +15,9 @@ from apps.common.exceptions import BusinessRuleViolation
 from apps.common.phone import mask_email, mask_phone
 
 from .models import OneTimeCode, OtpChannel
-from .sms import send_sms
+from .sms import SmsNotConfigured, send_sms
+
+log = logging.getLogger(__name__)
 
 
 def _generate_code() -> str:
@@ -81,13 +84,38 @@ def request_code(user, channel) -> dict:
         expires_at=now + timedelta(minutes=ttl),
     )
     message = f"Your P2P Lend verification code is {code}. It expires in {ttl} minutes. Never share it."
+    # A failed send raises, which rolls the new code back: the user can try again straight away.
     if channel == OtpChannel.EMAIL:
-        send_mail("Your P2P Lend verification code", message, None, [destination])
+        _send_code_email(destination, code, ttl, message)
         sent_to = mask_email(destination)
     else:
-        send_sms(destination, message)
+        try:
+            send_sms(destination, message)
+        except SmsNotConfigured as exc:
+            log.error("Verification SMS to %s not sent: %s", mask_phone(destination), exc)
+            raise BusinessRuleViolation("We couldn't send the text message just now. Try again in a few minutes.",
+                                        code="delivery_failed") from exc
         sent_to = mask_phone(destination)
     return {"channel": channel, "sent_to": sent_to, "expires_in_minutes": ttl}
+
+
+def _send_code_email(destination, code, ttl, text):
+    from apps.platform_config.mailer import MailError, send_email
+
+    html = (
+        '<div style="font-family:Arial,Helvetica,sans-serif;font-size:15px;color:#1f2328;max-width:480px">'
+        "<p>Use this code to verify your email address on P2P Lend:</p>"
+        f'<p style="font-size:30px;font-weight:bold;letter-spacing:6px;margin:18px 0">{escape(code)}</p>'
+        f"<p>It expires in {ttl} minutes. Never share it with anyone, including our staff.</p>"
+        '<p style="color:#6b7280;font-size:13px">If you didn\'t ask for this code, you can ignore this email.</p>'
+        "</div>"
+    )
+    try:
+        send_email("Your P2P Lend verification code", text, [destination], html_message=html)
+    except MailError as exc:
+        log.error("Verification email to %s not sent: %s", mask_email(destination), exc)
+        raise BusinessRuleViolation("We couldn't send the email just now. Try again in a few minutes.",
+                                    code="delivery_failed") from exc
 
 
 def verify_code(user, channel, code, request=None) -> User:

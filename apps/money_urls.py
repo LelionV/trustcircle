@@ -27,6 +27,11 @@ urlpatterns = [
     path("payments/<uuid:pk>/", payments.PaymentDetailView.as_view(), name="payment"),
     path("payments/<uuid:pk>/cancel/", payments.PaymentCancelView.as_view(), name="payment-cancel"),
     path("payments/<uuid:pk>/sandbox-confirm/", payments.SandboxConfirmView.as_view(), name="payment-sandbox"),
+    # M-Pesa (Daraja) results. Daraja refuses callback URLs containing "mpesa", so new payments use
+    # payments/callbacks/...; the payments/mpesa/... paths stay for payments started before.
+    path("payments/callbacks/stk/", payments.MpesaStkCallbackView.as_view(), name="daraja-stk-callback"),
+    path("payments/callbacks/payout-result/", payments.MpesaB2cResultView.as_view(), name="daraja-payout-result"),
+    path("payments/callbacks/payout-timeout/", payments.MpesaB2cTimeoutView.as_view(), name="daraja-payout-timeout"),
     path("payments/mpesa/callback/", payments.MpesaStkCallbackView.as_view(), name="mpesa-callback"),
     path("payments/mpesa/b2c-result/", payments.MpesaB2cResultView.as_view(), name="mpesa-b2c-result"),
     path("payments/mpesa/b2c-timeout/", payments.MpesaB2cTimeoutView.as_view(), name="mpesa-b2c-timeout"),

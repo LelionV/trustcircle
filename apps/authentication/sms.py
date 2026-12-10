@@ -17,7 +17,7 @@ class SmsNotConfigured(RuntimeError):
 
 
 def send_sms(phone: str, message: str) -> None:
-    # An SMS account saved in Configuration > Payments & SMS takes priority (TalkSasa).
+    # A TalkSasa account switched on in Payments, SMS & email takes priority.
     from apps.platform_config.services import active_sms
     from apps.platform_config.talksasa import SmsError, send_one
 

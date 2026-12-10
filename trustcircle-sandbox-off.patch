@@ -1,0 +1,36 @@
+From 0c9b9ff902d7780ab4ca3eba5b2f97e09e122c85 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 5 Dec 2026 10:47:39 +0300
+Subject: [PATCH] Turn sandbox payments off in production instead of refusing
+ to start
+
+Production now ignores SANDBOX_PAYMENTS_ENABLED and always disables sandbox
+payments, so a leftover True can no longer crash the app on hosts where the
+variable can't be edited. ALLOW_SANDBOX_IN_PRODUCTION=True still keeps them
+on for a private test server.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_011Auxprgft9PwUFN94WXxGZ
+---
+ config/settings/prod.py | 8 +++++---
+ 1 file changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/config/settings/prod.py b/config/settings/prod.py
+index 28d586a..4b85e7a 100644
+--- a/config/settings/prod.py
++++ b/config/settings/prod.py
+@@ -51,6 +51,8 @@ EMAIL_BACKEND = env(
+     "DJANGO_EMAIL_BACKEND", default="django.core.mail.backends.smtp.EmailBackend"
+ )
+ 
+-# Sandbox payments move no real money and must never be on in production.
+-if SANDBOX_PAYMENTS_ENABLED and not env.bool("ALLOW_SANDBOX_IN_PRODUCTION", default=False):  # noqa: F405
+-    raise RuntimeError("SANDBOX_PAYMENTS_ENABLED must be False in production.")
++# Sandbox payments move no real money, so production always turns them off,
++# whatever SANDBOX_PAYMENTS_ENABLED says. ALLOW_SANDBOX_IN_PRODUCTION=True keeps
++# them on, only for a private test server that no real users can reach.
++if not env.bool("ALLOW_SANDBOX_IN_PRODUCTION", default=False):
++    SANDBOX_PAYMENTS_ENABLED = False
+-- 
+2.43.0
+

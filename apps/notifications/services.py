@@ -4,7 +4,9 @@ notify(user, kind, title, body, link) — the one call every module uses.
 * In-app: always (a Notification row; the web app polls the unread count).
 * Push: sent to the user's registered phones when FCM is configured
   (settings.FCM_CREDENTIALS_FILE). Without it, push is skipped and logged.
-* Email: for the kinds in EMAIL_KINDS when settings.NOTIFICATION_EMAILS is on.
+* Email: for the kinds in EMAIL_KINDS, through the mail server saved in the
+  admin screen (when its "email copies of notifications" box is ticked), or
+  through Django's EMAIL_* settings when settings.NOTIFICATION_EMAILS is on.
 
 Delivery problems never break the business action that triggered them:
 push and email run after the database transaction commits, and errors are
@@ -13,7 +15,6 @@ logged rather than raised.
 import logging
 
 from django.conf import settings
-from django.core.mail import send_mail
 from django.db import IntegrityError, transaction
 from django.utils import timezone
 
@@ -50,9 +51,15 @@ def _deliver(notification_id):
         send_push(note)
     except Exception:  # noqa: BLE001
         log.exception("Push notification %s failed", note.pk)
-    if note.kind in EMAIL_KINDS and getattr(settings, "NOTIFICATION_EMAILS", False) and note.user.email:
+    if note.kind in EMAIL_KINDS and note.user.email:
         try:
-            send_mail(note.title, f"{note.body}\n\n— P2P Lend", settings.DEFAULT_FROM_EMAIL, [note.user.email])
+            from apps.platform_config.mailer import send_email
+            from apps.platform_config.services import active_mail
+
+            cfg = active_mail()
+            wanted = cfg.notification_emails if cfg else getattr(settings, "NOTIFICATION_EMAILS", False)
+            if wanted:
+                send_email(note.title, f"{note.body}\n\n— P2P Lend", [note.user.email], cfg=cfg)
         except Exception:  # noqa: BLE001
             log.exception("Notification email %s failed", note.pk)
 

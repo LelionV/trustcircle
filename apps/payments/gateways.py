@@ -1,6 +1,6 @@
 """
 Deposits through IntaSend, Pesapal and Paystack. Keys and switches come from
-the database (Configuration > Payments & SMS), not from .env.
+the database (Payments, SMS & email in the admin screen), not from .env.
 
 Each provider only says a request was accepted. Money moves when the provider's
 webhook arrives and the payment is verified, through payments.services.settle().
@@ -71,7 +71,7 @@ def _enabled(code):
     g = PaymentGateway.objects.filter(code=code).first()
     if g is None or not g.is_enabled or gateway_problems(g):
         raise ProviderNotConfigured(
-            f"{LABELS.get(code, code)} isn't switched on. An administrator can set it up under Configuration > Payments & SMS.")
+            f"{LABELS.get(code, code)} isn't switched on. An administrator can set it up under Payments, SMS & email.")
     return g
 
 

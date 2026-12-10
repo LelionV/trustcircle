@@ -336,10 +336,13 @@ OTP_TTL_MINUTES = 10
 OTP_MAX_ATTEMPTS = 5
 OTP_RESEND_SECONDS = 60
 OTP_MAX_PER_HOUR = 5
-# SMS delivery: "console" prints the message in the server log (development).
-# A real gateway (e.g. Africa's Talking) plugs in at apps.authentication.sms.
+# SMS delivery: a TalkSasa account switched on in the admin screen (Payments, SMS & email)
+# is used first. Without one, "console" prints the message in the server log (development).
 SMS_BACKEND = env("SMS_BACKEND", default="console")
+# Email: a mail server switched on in the admin screen is used first. Without one,
+# Django's EMAIL_* settings apply (console in development, SMTP in production).
 DEFAULT_FROM_EMAIL = env("DEFAULT_FROM_EMAIL", default="P2P Lend <no-reply@p2plend.local>")
+SMTP_EMAIL_BACKEND = "django.core.mail.backends.smtp.EmailBackend"
 
 # ---------------------------------------------------------------------------
 # Payments
@@ -348,6 +351,9 @@ DEFAULT_FROM_EMAIL = env("DEFAULT_FROM_EMAIL", default="P2P Lend <no-reply@p2ple
 # money: each payment waits until you press "Confirm" (as if you had entered
 # your M-Pesa PIN). Never enable it on a server handling real money.
 SANDBOX_PAYMENTS_ENABLED = env.bool("SANDBOX_PAYMENTS_ENABLED", default=False)
+# M-Pesa (Daraja) is normally set up in the admin screen (Payments, SMS & email > M-Pesa),
+# where sandbox and live credentials are kept side by side. These MPESA_* values are only
+# used while M-Pesa is not switched on there.
 MPESA = {
     "ENVIRONMENT": env("MPESA_ENVIRONMENT", default="sandbox"),  # sandbox | production
     "CONSUMER_KEY": env("MPESA_CONSUMER_KEY", default=""),
